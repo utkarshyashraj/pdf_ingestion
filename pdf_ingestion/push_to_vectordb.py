@@ -26,7 +26,7 @@ from pdf_ingestion.db import (
 from pdf_ingestion.embeddings import NomicEmbedder
 from pdf_ingestion.identifiers import flatten_identifiers
 from pdf_ingestion.metadata_extractor import extract_document_metadata
-from pdf_ingestion.parser import parse_pdf
+from pdf_ingestion.parser import parse_document
 from pdf_ingestion.semantic_text import build_semantic_text
 
 logger = logging.getLogger(__name__)
@@ -62,10 +62,15 @@ def _build_chunk_row(
     file_path: Path,
     embedding_model: str,
     doc_timestamp: datetime | None,
+    prev_id: str | None = None,
+    next_id: str | None = None,
 ) -> dict:
+    # Document metadata is applied first so per-chunk structure wins on any
+    # key they share; a chunk's own section must not be overwritten by a
+    # document-wide guess.
     metadata = {
-        **chunk["structural_meta"],
         **doc_meta,
+        **chunk["structural_meta"],
         "stable_path": chunk["stable_path"],
         "identifiers": flatten_identifiers(chunk["identifiers"]),
         "identifiers_by_kind": chunk["identifiers"],
@@ -75,6 +80,9 @@ def _build_chunk_row(
         "ordinal": chunk["ordinal"],
         "source_path": str(file_path),
         "file_name": file_path.name,
+        "record_id": chunk["record_id"],
+        "prev_chunk_id": prev_id,
+        "next_chunk_id": next_id,
     }
 
     return {
@@ -115,7 +123,9 @@ def ingest_pdf(
     file_path = Path(file_path)
     logger.info("Starting ingestion: %s", file_path.name)
 
-    elements = parse_pdf(file_path)
+    parsed = parse_document(file_path)
+    elements = parsed["elements"]
+    document = parsed["document"]
     if not elements:
         logger.warning("No elements parsed from %s", file_path.name)
         return {"file": file_path.name, "elements": 0, "chunks": 0}
@@ -126,16 +136,31 @@ def ingest_pdf(
     # source name collide on that constraint instead of updating in place.
     document_id = stable_id(DOCUMENTS_TABLE, str(file_path))
 
-    chunks = chunk_elements(elements, doc_id=document_id, config=ing_config)
+    chunks = chunk_elements(
+        elements, doc_id=document_id, config=ing_config, document=document
+    )
 
     full_text = "\n\n".join(element["text"] for element in elements)
     doc_meta = extract_document_metadata(
         full_text, llm_config=llm_config, max_tokens=ing_config.metadata_max_tokens
     )
+    # The parsed cover date is concrete evidence from the page; the model's
+    # effective_date is an inference, so it only fills a gap.
+    doc_meta.setdefault("document_title", document["title"])
+    if document.get("cover_date") and not doc_meta.get("effective_date"):
+        doc_meta["effective_date"] = document["cover_date"]
+
     doc_timestamp = _parse_timestamp(doc_meta.get("effective_date"))
 
     semantic_texts = [
         build_semantic_text(chunk, doc_meta, file_path.name) for chunk in chunks
+    ]
+
+    # Ids are computed for the whole document first so each row can record its
+    # neighbours, letting a retrieved fragment be widened into its context.
+    chunk_ids = [
+        stable_id(document_id, chunk["stable_path"], chunk["ordinal"])
+        for chunk in chunks
     ]
 
     embedder = NomicEmbedder(llm_config)
@@ -187,15 +212,13 @@ def ingest_pdf(
                     batch_texts = semantic_texts[start : start + WRITE_BATCH_SIZE]
                     embeddings = embedder.embed_documents(batch_texts)
 
-                    for chunk, semantic, embedding in zip(
-                        batch, batch_texts, embeddings
+                    for offset, (chunk, semantic, embedding) in enumerate(
+                        zip(batch, batch_texts, embeddings)
                     ):
-                        chunk_id = stable_id(
-                            document_id, chunk["stable_path"], chunk["ordinal"]
-                        )
+                        index = start + offset
                         row = _build_chunk_row(
                             chunk,
-                            chunk_id=chunk_id,
+                            chunk_id=chunk_ids[index],
                             source_id=source_id,
                             document_id=document_id,
                             semantic=semantic,
@@ -204,6 +227,12 @@ def ingest_pdf(
                             file_path=file_path,
                             embedding_model=llm_config.embedding_model,
                             doc_timestamp=doc_timestamp,
+                            prev_id=chunk_ids[index - 1] if index else None,
+                            next_id=(
+                                chunk_ids[index + 1]
+                                if index + 1 < len(chunk_ids)
+                                else None
+                            ),
                         )
                         sql, values = build_insert(
                             CHUNKS_TABLE,

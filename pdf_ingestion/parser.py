@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -34,6 +35,35 @@ MIN_TABLE_COLUMNS = 2
 
 # A sparse grid is prose that column detection misread as a table.
 MIN_TABLE_FILL_RATIO = 0.5
+
+# Cover-page title bounds: long enough to be more than a brand line, short
+# enough to exclude body paragraphs typeset large.
+TITLE_MIN_CHARS = 20
+TITLE_MAX_CHARS = 140
+
+# Repetition thresholds for running header/footer detection.
+RUNNING_TEXT_FRACTION = 0.25
+RUNNING_TEXT_MIN_PAGES = 4
+
+# A run of dot leaders before a page number is a contents entry.
+_TOC_LEADER = re.compile(r"\.{4,}\s*\d+|\u2026{2,}\s*\d+")
+
+BOILERPLATE_MARKERS = (
+    "all rights reserved",
+    "copyright ©",
+    "© copyright",
+    "trademarks of their respective",
+    "registered trademark",
+    "documentation accessibility",
+    "oracle customer support",
+    "no part of this publication may be reproduced",
+)
+
+_COVER_DATE = re.compile(
+    r"(?:January|February|March|April|May|June|July|August|September|October"
+    r"|November|December)\s+\d{4}|\b(?:19|20)\d{2}\b\s*$",
+    re.IGNORECASE,
+)
 
 # Two detections covering this much of the same area are the same table.
 TABLE_DUPLICATE_OVERLAP = 0.7
@@ -345,14 +375,17 @@ def _extract_tables(page: fitz.Page, page_number: int) -> list[dict]:
             continue
         accepted_bboxes.append(bbox)
 
+        table_text = _table_to_text(header, rows)
         elements.append(
             {
-                "text": _table_to_text(header, rows),
+                "text": table_text,
                 "element_type": "table",
                 "page_number": page_number,
                 "bbox": bbox,
                 "heading_level": None,
                 "table": {"header": header, "rows": rows},
+                "is_boilerplate": is_boilerplate(table_text),
+                "is_running_text": False,
             }
         )
 
@@ -364,6 +397,7 @@ def _extract_text_blocks(
     page_number: int,
     profile: dict,
     table_bboxes: list[list[float]],
+    running_text: set[str],
 ) -> list[dict]:
     elements = []
     level_by_size = profile["level_by_size"]
@@ -416,16 +450,26 @@ def _extract_text_blocks(
         if heading_level is not None and len(text) > MAX_HEADING_CHARS:
             heading_level = None
 
+        boilerplate = is_boilerplate(text)
+        running = text in running_text
+
+        # A repeated header or a legal notice must not open a section, or the
+        # whole document collapses underneath it.
+        if heading_level is not None and (boilerplate or running):
+            heading_level = None
+
         element_type = "heading" if heading_level else "paragraph"
 
         elements.append(
             {
-                "text": text,
+                "text": normalize_heading(text) if heading_level else text,
                 "element_type": element_type,
                 "page_number": page_number,
                 "bbox": bbox,
                 "heading_level": heading_level,
                 "table": None,
+                "is_boilerplate": boilerplate,
+                "is_running_text": running,
             }
         )
 
@@ -454,6 +498,167 @@ def _attach_hierarchy(elements: list[dict]) -> None:
         element["hierarchy"] = hierarchy
 
 
+def find_running_text(doc: fitz.Document, sample_pages: int = 60) -> set[str]:
+    """
+    Text that repeats across pages, i.e. running headers and footers.
+
+    A brand line printed at the top of every page is typeset large and would
+    otherwise be promoted to a top-level heading, swallowing the real section
+    structure beneath it. Repetition identifies it without needing to know
+    anything about the document, which page-position heuristics do not, since
+    headers sit at different offsets in different templates.
+    """
+    page_count = min(len(doc), sample_pages)
+    if page_count < RUNNING_TEXT_MIN_PAGES:
+        return set()
+
+    seen: Counter[str] = Counter()
+    for page_index in range(page_count):
+        on_page = set()
+        for block in doc[page_index].get_text("dict")["blocks"]:
+            if block.get("type") != 0:
+                continue
+            for line in block.get("lines", []):
+                text = "".join(
+                    span.get("text", "") for span in line.get("spans", [])
+                ).strip()
+                if text and len(text) <= MAX_HEADING_CHARS:
+                    on_page.add(text)
+        seen.update(on_page)
+
+    threshold = max(RUNNING_TEXT_MIN_PAGES, int(page_count * RUNNING_TEXT_FRACTION))
+    running = {text for text, count in seen.items() if count >= threshold}
+
+    if running:
+        logger.info(
+            "Running header/footer text on %d+ of %d pages: %s",
+            threshold,
+            page_count,
+            sorted(running)[:6],
+        )
+    return running
+
+
+def normalize_heading(text: str) -> str:
+    """
+    Tidy a heading so it reads as a clean section label.
+
+    Contents pages set the chapter number, title and page number as one block,
+    which arrives as "1What's New in This Release\\n1". Left alone that string
+    becomes the section label on every chunk beneath it and pollutes the
+    embedded context, so the number is separated from the title and the
+    trailing page reference dropped.
+    """
+    cleaned = re.sub(r"\s+", " ", text).strip()
+    cleaned = re.sub(r"^(\d+(?:\.\d+)*)(?=[A-Z\u2018\u2019\"'])", r"\1 ", cleaned)
+
+    # A bare number at the end is a contents page reference, but only when the
+    # heading carries other words, so "Appendix 3" survives intact.
+    trailing = re.match(r"^(.*[A-Za-z].*?)\s+\d{1,4}$", cleaned)
+    if trailing:
+        cleaned = trailing.group(1).strip()
+
+    return cleaned
+
+
+def is_boilerplate(text: str) -> bool:
+    """
+    Whether a block is legal notice or contents-listing rather than content.
+
+    These blocks answer nothing but are typeset like real text, so they are
+    flagged rather than deleted: retrieval can rank them last while a direct
+    question about licensing can still reach them.
+    """
+    if _TOC_LEADER.search(text):
+        return True
+
+    lowered = text.lower()
+    return any(marker in lowered for marker in BOILERPLATE_MARKERS)
+
+
+def _cover_lines(page: fitz.Page) -> dict[float, list[tuple[float, str]]]:
+    lines: dict[float, list[tuple[float, str]]] = {}
+    for block in page.get_text("dict")["blocks"]:
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            text = "".join(span["text"] for span in line.get("spans", [])).strip()
+            if not text or len(text) > TITLE_MAX_CHARS:
+                continue
+            size = _round_size(max(span["size"] for span in line["spans"]))
+            lines.setdefault(size, []).append((round(line["bbox"][1], 1), text))
+    return lines
+
+
+def infer_document_title(doc: fitz.Document, file_path: Path) -> tuple[str, str | None]:
+    """
+    Infer a document's title and the date printed alongside it.
+
+    The embedded /Title is preferred but is empty in most real PDFs, so the
+    fallback reads the cover page: title lines are the largest type on it.
+    Sizes are merged from largest down until the result is substantive, which
+    is what stitches a brand line such as "Siebel" onto the actual title
+    beneath it instead of stopping at the brand alone.
+    """
+    embedded = ((doc.metadata or {}).get("title") or "").strip()
+
+    parts: list[str] = []
+    if len(doc):
+        lines = _cover_lines(doc[0])
+        for size in sorted(lines, reverse=True):
+            for _, text in sorted(lines[size]):
+                if text not in parts:
+                    parts.append(text)
+            if len(" ".join(parts)) >= TITLE_MIN_CHARS:
+                break
+
+    cover = " ".join(parts)[:TITLE_MAX_CHARS].strip()
+
+    # Cover pages usually print a publication date in the same type as the
+    # title. It is real information, so it is lifted out rather than dropped.
+    cover_date = None
+    match = _COVER_DATE.search(cover)
+    if match:
+        cover_date = match.group(0).strip()
+        cover = cover[: match.start()].strip(" -–—,")
+
+    if len(embedded) >= TITLE_MIN_CHARS:
+        title = embedded
+    elif len(cover) >= TITLE_MIN_CHARS:
+        title = cover
+    else:
+        title = embedded or cover or file_path.stem.replace("_", " ").replace("-", " ")
+
+    return title.strip(), cover_date
+
+
+def parse_document(file_path: str | Path) -> dict:
+    """
+    Parse a PDF into structured elements plus a document-level profile.
+
+    The profile carries what only the whole file can tell us — inferred title,
+    cover date, page count — which the chunker needs in order to give every
+    knowledge object correct document context.
+    """
+    file_path = Path(file_path)
+    if not file_path.exists():
+        raise FileNotFoundError(f"PDF not found: {file_path}")
+
+    doc = fitz.open(str(file_path))
+    try:
+        title, cover_date = infer_document_title(doc, file_path)
+        document = {
+            "title": title,
+            "cover_date": cover_date,
+            "page_count": len(doc),
+            "file_name": file_path.name,
+        }
+    finally:
+        doc.close()
+
+    return {"elements": parse_pdf(file_path), "document": document}
+
+
 def parse_pdf(file_path: str | Path) -> list[dict]:
     """
     Parse a PDF into structured elements.
@@ -474,6 +679,7 @@ def parse_pdf(file_path: str | Path) -> list[dict]:
 
     try:
         profile = profile_font_sizes(doc)
+        running_text = find_running_text(doc)
         elements: list[dict] = []
 
         for page_index in range(len(doc)):
@@ -484,7 +690,7 @@ def parse_pdf(file_path: str | Path) -> list[dict]:
             table_bboxes = [element["bbox"] for element in table_elements]
 
             text_elements = _extract_text_blocks(
-                page, page_number, profile, table_bboxes
+                page, page_number, profile, table_bboxes, running_text
             )
 
             page_elements = text_elements + table_elements

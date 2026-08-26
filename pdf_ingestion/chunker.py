@@ -5,6 +5,7 @@ import re
 
 from pdf_ingestion.config import IngestionConfig, ingestion_config
 from pdf_ingestion.identifiers import extract_identifiers, select_record_id
+from pdf_ingestion.parser import is_boilerplate
 
 logger = logging.getLogger(__name__)
 
@@ -18,6 +19,11 @@ CHUNK_TYPE_KNOWLEDGE_OBJECT = "knowledge_object"
 CHUNK_TYPE_TEXT_WINDOW = "text_window"
 
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+_URL = re.compile(r"https?://|\bwww\.")
+_NUMERIC = re.compile(r"\d")
+# Punctuation density typical of code and payloads rather than prose.
+_CODE_MARKER = re.compile(r"[{}\[\]]|</|/>|\b(?:GET|POST|PUT|PATCH|DELETE)\b|::|=>")
 
 # Lines this short inside a multi-line block are column-wrap debris, not words.
 VERTICAL_FRAGMENT_MAX_CHARS = 2
@@ -152,6 +158,39 @@ def _row_to_text(header: list[str], row: list[str]) -> str:
     return "\n".join(parts)
 
 
+def _pages_for_span(
+    page_map: list[tuple[int, int, int]], start: int, end: int
+) -> tuple[int | None, int | None]:
+    """
+    Pages covered by a character span of a section's joined text.
+
+    A section can run over many pages, so a window cut from the middle of one
+    belongs to whichever pages its own text came from, not to wherever the
+    section happened to start.
+    """
+    pages = [
+        page
+        for begin, finish, page in page_map
+        if begin < end and finish > start
+    ]
+    return (min(pages), max(pages)) if pages else (None, None)
+
+
+def _content_flags(text: str) -> dict:
+    """
+    Shape of a chunk's content, independent of what the document is about.
+
+    These let a retriever or an answering prompt tell a code sample from a
+    prose explanation without re-reading the body, and let a caller filter to
+    the kind of evidence a question needs.
+    """
+    return {
+        "has_url": bool(_URL.search(text)),
+        "has_numeric": bool(_NUMERIC.search(text)),
+        "has_code": bool(_CODE_MARKER.search(text)),
+    }
+
+
 def _build_chunk(
     *,
     text: str,
@@ -159,11 +198,13 @@ def _build_chunk(
     object_type: str,
     chunk_type: str,
     ordinal: int,
-    doc_title: str | None,
+    doc_context: dict,
     extra_meta: dict | None = None,
+    pages: tuple[int | None, int | None] | None = None,
 ) -> dict:
     hierarchy = element.get("hierarchy", {})
     heading_path = hierarchy.get("section_path") or ""
+    doc_title = doc_context.get("title")
 
     # The document title is usually also the top heading; prepending it again
     # would repeat it in every path.
@@ -182,19 +223,39 @@ def _build_chunk(
     section = heading_chain[-1] if heading_chain else None
 
     identifiers = extract_identifiers(text, heading_path)
+    content = _normalize(text)
+
+    page_start, page_end = pages or (None, None)
+    if page_start is None:
+        page_start = page_end = element.get("page_number")
 
     structural_meta = {
         "title": doc_title,
+        "document_title": doc_title,
+        "cover_date": doc_context.get("cover_date"),
+        "page_count": doc_context.get("page_count"),
         "section_path": stable_path,
+        "section": section,
         "heading_chain": heading_chain,
         "heading_depth": hierarchy.get("depth", 0),
         "h1_header": hierarchy.get("h1"),
         "h2_header": hierarchy.get("h2"),
         "h3_header": hierarchy.get("h3"),
-        "page_number": element.get("page_number"),
+        "page_number": page_start,
+        "page_start": page_start,
+        "page_end": page_end,
         "has_table": object_type in (OBJECT_TYPE_TABLE, OBJECT_TYPE_TABLE_ROW),
-        "has_code": element.get("element_type") == "code",
         "has_figure": element.get("element_type") == "figure",
+        # Judged on the chunk's own text, not the anchor element's: a section
+        # is anchored by its heading, so an inherited flag would always be
+        # false for the legal notices that end up inside one.
+        "is_boilerplate": bool(element.get("is_boilerplate")) or is_boilerplate(content),
+        "is_running_text": bool(element.get("is_running_text")),
+        "identifier_kinds": sorted(k for k, v in identifiers.items() if v),
+        "char_count": len(content),
+        "word_count": len(content.split()),
+        "token_estimate": estimate_tokens(content),
+        **_content_flags(content),
     }
     if extra_meta:
         structural_meta.update(extra_meta)
@@ -202,12 +263,12 @@ def _build_chunk(
     return {
         "ordinal": ordinal,
         "raw_text": text,
-        "content": _normalize(text),
+        "content": content,
         "object_type": object_type,
         "chunk_type": chunk_type,
         "stable_path": stable_path,
         "section": section,
-        "page_number": element.get("page_number"),
+        "page_number": page_start,
         "identifiers": identifiers,
         "record_id": select_record_id(identifiers),
         "structural_meta": structural_meta,
@@ -215,7 +276,7 @@ def _build_chunk(
 
 
 def _chunk_table(
-    element: dict, ordinal: int, doc_title: str | None, max_tokens: int
+    element: dict, ordinal: int, doc_context: dict, max_tokens: int
 ) -> list[dict]:
     """
     Emit one knowledge object per row plus a summary of the whole table.
@@ -239,7 +300,7 @@ def _chunk_table(
                 object_type=OBJECT_TYPE_TABLE_ROW,
                 chunk_type=CHUNK_TYPE_KNOWLEDGE_OBJECT,
                 ordinal=ordinal + len(chunks),
-                doc_title=doc_title,
+                doc_context=doc_context,
                 extra_meta={"table_row_index": position, "table_columns": header},
             )
         )
@@ -253,7 +314,7 @@ def _chunk_table(
                 object_type=OBJECT_TYPE_TABLE,
                 chunk_type=CHUNK_TYPE_KNOWLEDGE_OBJECT,
                 ordinal=ordinal + len(chunks),
-                doc_title=doc_title,
+                doc_context=doc_context,
                 extra_meta={"table_columns": header, "table_row_count": len(rows)},
             )
         )
@@ -262,7 +323,12 @@ def _chunk_table(
 
 
 def _window_text(
-    text: str, element: dict, ordinal: int, doc_title: str | None, config: IngestionConfig
+    text: str,
+    element: dict,
+    ordinal: int,
+    doc_context: dict,
+    config: IngestionConfig,
+    page_map: list[tuple[int, int, int]] | None = None,
 ) -> list[dict]:
     """Split oversized prose into boundary-safe overlapping windows."""
     chunks: list[dict] = []
@@ -270,13 +336,23 @@ def _window_text(
 
     remaining = text
     carry = ""
+    consumed = 0
 
     while remaining:
         budget = max(max_chars - len(carry), 1)
         piece = _cut_at_boundary(remaining, budget)
 
         window = (carry + " " + piece).strip() if carry else piece.strip()
-        remaining = remaining[len(piece) :].lstrip()
+        pages = (
+            _pages_for_span(page_map, consumed, consumed + len(piece))
+            if page_map
+            else None
+        )
+
+        consumed += len(piece)
+        trimmed = remaining[len(piece) :]
+        consumed += len(trimmed) - len(trimmed.lstrip())
+        remaining = trimmed.lstrip()
 
         if window:
             chunks.append(
@@ -286,7 +362,8 @@ def _window_text(
                     object_type=OBJECT_TYPE_PROSE_WINDOW,
                     chunk_type=CHUNK_TYPE_TEXT_WINDOW,
                     ordinal=ordinal + len(chunks),
-                    doc_title=doc_title,
+                    doc_context=doc_context,
+                    pages=pages,
                 )
             )
 
@@ -299,7 +376,7 @@ def _flush_section(
     buffer: list[dict],
     anchor: dict | None,
     ordinal: int,
-    doc_title: str | None,
+    doc_context: dict,
     config: IngestionConfig,
 ) -> list[dict]:
     """
@@ -311,10 +388,27 @@ def _flush_section(
     if not buffer:
         return []
 
-    text = "\n\n".join(item["text"] for item in buffer if item["text"].strip()).strip()
+    # Offsets of each source element inside the joined text, so a window can be
+    # traced back to the page it actually came from.
+    separator = "\n\n"
+    page_map: list[tuple[int, int, int]] = []
+    pieces: list[str] = []
+    offset = 0
+    for item in buffer:
+        piece = item["text"]
+        if not piece.strip():
+            continue
+        if pieces:
+            offset += len(separator)
+        pieces.append(piece)
+        page_map.append((offset, offset + len(piece), item.get("page_number")))
+        offset += len(piece)
+
+    text = separator.join(pieces).strip()
     if not text:
         return []
 
+    page_map = [entry for entry in page_map if entry[2] is not None]
     element = anchor or buffer[0]
 
     if estimate_tokens(text) <= config.chunk_size_tokens:
@@ -325,17 +419,19 @@ def _flush_section(
                 object_type=OBJECT_TYPE_SECTION,
                 chunk_type=CHUNK_TYPE_KNOWLEDGE_OBJECT,
                 ordinal=ordinal,
-                doc_title=doc_title,
+                doc_context=doc_context,
+                pages=_pages_for_span(page_map, 0, len(text)) if page_map else None,
             )
         ]
 
-    return _window_text(text, element, ordinal, doc_title, config)
+    return _window_text(text, element, ordinal, doc_context, config, page_map)
 
 
 def chunk_elements(
     elements: list[dict],
     doc_id: str | None = None,
     config: IngestionConfig | None = None,
+    document: dict | None = None,
 ) -> list[dict]:
     """
     Convert parsed elements into knowledge objects.
@@ -343,17 +439,23 @@ def chunk_elements(
     Structured content becomes one object per logical record; free-form prose
     is grouped by heading and falls back to overlapping windows only when a
     section exceeds the token budget.
+
+    ``document`` carries the file-level profile from the parser. Without it the
+    title falls back to the first top-level heading, which on a cover page is
+    often just a brand line.
     """
     config = config or ingestion_config
 
-    doc_title = next(
-        (
-            element["text"]
-            for element in elements
-            if element.get("heading_level") == 1
-        ),
-        None,
-    )
+    doc_context = dict(document or {})
+    if not doc_context.get("title"):
+        doc_context["title"] = next(
+            (
+                element["text"]
+                for element in elements
+                if element.get("heading_level") == 1
+            ),
+            None,
+        )
 
     chunks: list[dict] = []
     buffer: list[dict] = []
@@ -364,11 +466,11 @@ def chunk_elements(
 
         if element_type == "table":
             chunks.extend(
-                _flush_section(buffer, anchor, len(chunks), doc_title, config)
+                _flush_section(buffer, anchor, len(chunks), doc_context, config)
             )
             buffer, anchor = [], None
             chunks.extend(
-                _chunk_table(element, len(chunks), doc_title, config.chunk_size_tokens)
+                _chunk_table(element, len(chunks), doc_context, config.chunk_size_tokens)
             )
             continue
 
@@ -377,7 +479,7 @@ def chunk_elements(
 
         if element.get("heading_level"):
             chunks.extend(
-                _flush_section(buffer, anchor, len(chunks), doc_title, config)
+                _flush_section(buffer, anchor, len(chunks), doc_context, config)
             )
             buffer, anchor = [element], element
             continue
@@ -386,14 +488,25 @@ def chunk_elements(
             anchor = element
         buffer.append(element)
 
-    chunks.extend(_flush_section(buffer, anchor, len(chunks), doc_title, config))
+    chunks.extend(_flush_section(buffer, anchor, len(chunks), doc_context, config))
 
     kept = [chunk for chunk in chunks if is_substantive(chunk["content"])]
     dropped = len(chunks) - len(kept)
 
+    total = len(kept)
     for position, chunk in enumerate(kept):
         chunk["ordinal"] = position
         chunk["doc_id"] = doc_id
+        # Position lets a caller widen a hit into its surroundings, which is
+        # what makes a twelve-token table row answerable in isolation.
+        chunk["structural_meta"].update(
+            {
+                "ordinal": position,
+                "chunk_count": total,
+                "prev_ordinal": position - 1 if position else None,
+                "next_ordinal": position + 1 if position + 1 < total else None,
+            }
+        )
 
     logger.info(
         "Built %d knowledge objects (doc_id=%s, dropped %d insubstantial)",

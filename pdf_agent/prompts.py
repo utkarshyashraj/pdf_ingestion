@@ -37,6 +37,11 @@ Answer the user's question using ONLY the provided context chunks.
 If the context is insufficient, say so clearly instead of guessing.
 Cite the chunks you use by their document/file name and page if available.
 
+A chunk may include "surrounding_context" holding neighbouring text. Use it to
+interpret a terse chunk, but cite only the chunk itself, never the context.
+A chunk may include "table_columns" naming the columns of the table it came
+from, which tells you what each value in the row means.
+
 Return JSON with this schema:
 {
   "answer": string,
@@ -145,6 +150,14 @@ def build_synthesis_messages(
             entry["version"] = meta["version_label"]
         if chunk.get("record_id"):
             entry["record_id"] = chunk["record_id"]
+        if meta.get("document_title"):
+            entry["document_title"] = meta["document_title"]
+        if meta.get("table_columns"):
+            entry["table_columns"] = meta["table_columns"]
+        # Surrounding text for chunks too terse to interpret alone. Marked as
+        # context so the model does not cite it as the source of the answer.
+        if chunk.get("context_text"):
+            entry["surrounding_context"] = chunk["context_text"][:800]
         chunks_for_llm.append(entry)
 
     return [

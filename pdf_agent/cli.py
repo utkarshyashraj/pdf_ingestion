@@ -18,7 +18,7 @@ from pathlib import Path
 from pdf_agent.agent import AgentState, RAGAgent
 from pdf_agent.doctor import run_diagnostics
 from pdf_ingestion.chunker import chunk_elements
-from pdf_ingestion.parser import parse_pdf
+from pdf_ingestion.parser import parse_document
 from pdf_ingestion.push_to_vectordb import ingest_directory, ingest_pdf
 from pdf_ingestion.semantic_text import build_semantic_text
 
@@ -58,8 +58,11 @@ def cmd_ingest(args: argparse.Namespace) -> int:
 def cmd_inspect(args: argparse.Namespace) -> int:
     """Parse and chunk without touching the database or the embedding host."""
     path = Path(args.path)
-    elements = parse_pdf(path)
-    chunks = chunk_elements(elements, doc_id="inspect")
+    parsed = parse_document(path)
+    elements = parsed["elements"]
+    chunks = chunk_elements(
+        elements, doc_id="inspect", document=parsed["document"]
+    )
 
     preview = []
     for chunk in chunks[: args.limit]:

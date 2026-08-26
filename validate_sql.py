@@ -18,6 +18,11 @@ import psycopg2
 import psycopg2.extras
 
 from pdf_ingestion.db import build_insert, stable_id, writable_columns
+from pdf_ingestion.retrieve import (
+    BOILERPLATE_PENALTY,
+    HYBRID_SQL,
+    IDENTIFIER_BOOST,
+)
 
 DSN = "dbname=rag_validation_scratch"
 
@@ -75,6 +80,60 @@ ORDER BY (COALESCE(1.0 / (%(rrf_k)s + k.rank), 0.0) + CASE
 LIMIT %(top_k)s;
 """
 
+# pgvector is unavailable locally, so `vector` and `<=>` are stubbed with a
+# deterministic stand-in. That is enough to execute the real retrieval query
+# verbatim and check its fusion, boost, and penalty arithmetic; only the
+# quality of vector ranking itself goes untested.
+VECTOR_STUB_SCHEMA = """
+DROP TABLE IF EXISTS scratch_hybrid;
+DROP OPERATOR IF EXISTS <=> (text, text);
+DROP FUNCTION IF EXISTS scratch_vec_distance(text, text);
+DROP DOMAIN IF EXISTS vector;
+
+CREATE DOMAIN vector AS text;
+
+CREATE FUNCTION scratch_vec_distance(a text, b text) RETURNS float8
+    AS $$ SELECT (abs(length(a) - length(b)))::float8 / 1000 $$
+    LANGUAGE sql IMMUTABLE;
+
+CREATE OPERATOR <=> (
+    LEFTARG = text, RIGHTARG = text, FUNCTION = scratch_vec_distance
+);
+
+CREATE TABLE scratch_hybrid (
+    id            text PRIMARY KEY,
+    source_id     text,
+    document_id   text,
+    record_id     text,
+    content_type  text,
+    chunk_type    text,
+    content       text,
+    semantic_text text,
+    raw_text      text,
+    page_number   int,
+    section       text,
+    metadata      jsonb DEFAULT '{}'::jsonb,
+    embedding     vector,
+    created_at    timestamptz DEFAULT now(),
+    tsv           tsvector GENERATED ALWAYS AS (
+                      to_tsvector('english', coalesce(semantic_text, content, ''))
+                  ) STORED
+);
+"""
+
+HYBRID_ROWS = [
+    {
+        "id": "h-content",
+        "content": "Workflow policies are configured in the Business Process Framework.",
+        "metadata": {"identifiers": [], "is_boilerplate": False},
+    },
+    {
+        "id": "h-boilerplate",
+        "content": "Copyright © Oracle. Workflow policies. All rights reserved.",
+        "metadata": {"identifiers": [], "is_boilerplate": True},
+    },
+]
+
 ROWS = [
     {
         "record_id": "39147200",
@@ -103,6 +162,67 @@ def check(label: str, ok: bool, detail: str = "") -> None:
     print(f"[{'PASS' if ok else 'FAIL'}] {label}{f': {detail}' if detail else ''}")
     if not ok:
         failures.append(label)
+
+
+def check_hybrid_ranking(conn) -> None:
+    """Run the production retrieval query against the stubbed vector type."""
+    with conn.cursor() as cur:
+        cur.execute(VECTOR_STUB_SCHEMA)
+
+        columns = writable_columns(cur, "scratch_hybrid")
+        for row in HYBRID_ROWS:
+            payload = {
+                "id": row["id"],
+                "content": row["content"],
+                "semantic_text": row["content"],
+                "raw_text": row["content"],
+                "record_id": None,
+                "content_type": "section",
+                "chunk_type": "knowledge_object",
+                "page_number": 1,
+                "section": "Workflow",
+                "metadata": json.dumps(row["metadata"]),
+                "embedding": "[0.1, 0.2]",
+            }
+            sql, values = build_insert(
+                "scratch_hybrid",
+                payload,
+                columns,
+                casts={"embedding": "vector", "metadata": "jsonb"},
+                update_on_conflict=True,
+            )
+            cur.execute(sql, values)
+
+    sql = HYBRID_SQL.format(table="scratch_hybrid", filter_clauses="")
+    with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as dcur:
+        dcur.execute(
+            sql,
+            {
+                "query_vector": "[0.1, 0.2]",
+                "query_text": "workflow policies",
+                "candidates": 50,
+                "top_k": 5,
+                "rrf_k": 60,
+                "identifiers": [""],
+                "has_identifiers": False,
+                "identifier_boost": IDENTIFIER_BOOST,
+                "boilerplate_penalty": BOILERPLATE_PENALTY,
+            },
+        )
+        hits = dcur.fetchall()
+
+    check("production hybrid query executes", len(hits) == 2, f"{len(hits)} rows")
+    if len(hits) == 2:
+        check(
+            "boilerplate ranked below real content",
+            hits[0]["id"] == "h-content" and hits[-1]["id"] == "h-boilerplate",
+            f"{hits[0]['id']} then {hits[-1]['id']}",
+        )
+        check(
+            "penalty subtracted from score",
+            float(hits[-1]["boilerplate_penalty"]) == BOILERPLATE_PENALTY
+            and float(hits[-1]["score"]) < float(hits[0]["score"]),
+        )
 
 
 def main() -> int:
@@ -255,6 +375,8 @@ def main() -> int:
                     },
                 )
                 check("metadata filter executes", True, f"{dcur.rowcount} rows")
+
+            check_hybrid_ranking(conn)
 
         print()
         if failures:

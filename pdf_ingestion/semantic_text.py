@@ -21,6 +21,7 @@ DOC_CONTEXT_FIELDS = (
 )
 
 MAX_IDENTIFIERS_IN_CONTEXT = 8
+MAX_COLUMNS_IN_CONTEXT = 12
 
 
 def build_semantic_text(
@@ -32,8 +33,9 @@ def build_semantic_text(
     Compose document context, section path, and identifiers ahead of the body.
     """
     lines: list[str] = []
+    structural = chunk.get("structural_meta") or {}
 
-    title = chunk.get("structural_meta", {}).get("title")
+    title = structural.get("document_title") or structural.get("title")
     if title:
         lines.append(f"Document: {title}")
     elif file_name:
@@ -51,6 +53,14 @@ def build_semantic_text(
     stable_path = chunk.get("stable_path")
     if stable_path:
         lines.append(f"Section: {stable_path}")
+
+    # A row reads as "Column: value" but the table's own column list is the
+    # vocabulary a question about the table will use, so it is stated too.
+    columns = structural.get("table_columns")
+    if columns:
+        named = [str(column) for column in columns if str(column).strip()]
+        if named:
+            lines.append(f"Table columns: {', '.join(named[:MAX_COLUMNS_IN_CONTEXT])}")
 
     identifiers = flatten_identifiers(chunk.get("identifiers") or {})
     if identifiers:

@@ -20,8 +20,17 @@ RRF_K = 60
 # far stronger signal than semantic proximity.
 IDENTIFIER_BOOST = 1.0
 
+# Copyright notices and running headers match plausibly on wording but answer
+# nothing. Penalised rather than filtered, so a direct question about
+# licensing can still surface them.
+BOILERPLATE_PENALTY = 0.5
+
 CANDIDATE_MULTIPLIER = 10
 MIN_CANDIDATES = 50
+
+# A chunk this small is usually a table row that needs its surroundings to be
+# interpretable on its own.
+CONTEXT_EXPANSION_MAX_WORDS = 40
 
 HYBRID_SQL = """
 WITH vector_hits AS (
@@ -56,37 +65,50 @@ fused AS (
         k.rank AS keyword_rank
     FROM vector_hits v
     FULL OUTER JOIN keyword_hits k ON v.id = k.id
+),
+scored AS (
+    SELECT
+        c.id,
+        c.content,
+        c.semantic_text,
+        c.raw_text,
+        c.record_id,
+        c.content_type,
+        c.chunk_type,
+        c.section,
+        c.page_number,
+        c.metadata,
+        f.rrf_score,
+        f.vector_distance,
+        f.vector_rank,
+        f.keyword_rank,
+        CASE
+            WHEN %(has_identifiers)s
+                 AND c.metadata->'identifiers' ?| %(identifiers)s
+            THEN %(identifier_boost)s
+            ELSE 0.0
+        END AS identifier_boost,
+        CASE
+            WHEN COALESCE((c.metadata->>'is_boilerplate')::boolean, false)
+              OR COALESCE((c.metadata->>'is_running_text')::boolean, false)
+            THEN %(boilerplate_penalty)s
+            ELSE 0.0
+        END AS boilerplate_penalty
+    FROM fused f
+    JOIN {table} c ON c.id = f.id
 )
 SELECT
-    c.id,
-    c.content,
-    c.semantic_text,
-    c.raw_text,
-    c.record_id,
-    c.content_type,
-    c.chunk_type,
-    c.section,
-    c.page_number,
-    c.metadata,
-    f.rrf_score,
-    f.vector_distance,
-    f.vector_rank,
-    f.keyword_rank,
-    CASE
-        WHEN %(has_identifiers)s
-             AND c.metadata->'identifiers' ?| %(identifiers)s
-        THEN %(identifier_boost)s
-        ELSE 0.0
-    END AS identifier_boost
-FROM fused f
-JOIN {table} c ON c.id = f.id
-ORDER BY (f.rrf_score + CASE
-        WHEN %(has_identifiers)s
-             AND c.metadata->'identifiers' ?| %(identifiers)s
-        THEN %(identifier_boost)s
-        ELSE 0.0
-    END) DESC
+    *,
+    rrf_score + identifier_boost - boilerplate_penalty AS score
+FROM scored
+ORDER BY score DESC
 LIMIT %(top_k)s;
+"""
+
+NEIGHBOUR_SQL = """
+SELECT id, content, section, page_number, metadata
+FROM {table}
+WHERE id = ANY(%(ids)s);
 """
 
 
@@ -167,6 +189,7 @@ class KnowledgeRetriever:
         query: str,
         filters: dict[str, Any] | None = None,
         top_k: int = 5,
+        expand_context: bool = True,
     ) -> list[dict]:
         """Return the top matching knowledge objects for a query."""
         query_vector = self.embedder.embed_query(query)
@@ -185,6 +208,7 @@ class KnowledgeRetriever:
             "identifiers": identifiers or [""],
             "has_identifiers": bool(identifiers),
             "identifier_boost": IDENTIFIER_BOOST,
+            "boilerplate_penalty": BOILERPLATE_PENALTY,
             **filter_params,
         }
 
@@ -213,14 +237,17 @@ class KnowledgeRetriever:
                     "page_number": row["page_number"],
                     "metadata": metadata,
                     "metadata_json": metadata,
-                    "score": float(row["rrf_score"] or 0.0)
-                    + float(row["identifier_boost"] or 0.0),
+                    "score": float(row["score"] or 0.0),
                     "vector_distance": row["vector_distance"],
                     "vector_rank": row["vector_rank"],
                     "keyword_rank": row["keyword_rank"],
                     "identifier_match": bool(row["identifier_boost"]),
+                    "is_boilerplate": bool(row["boilerplate_penalty"]),
                 }
             )
+
+        if expand_context:
+            self._expand_small_chunks(results)
 
         logger.info(
             "Retrieved %d objects (top_k=%d, identifiers=%s)",
@@ -229,3 +256,56 @@ class KnowledgeRetriever:
             identifiers or "none",
         )
         return results
+
+    def _expand_small_chunks(self, results: list[dict]) -> None:
+        """
+        Attach adjacent text to results too small to stand alone.
+
+        A table row such as "Entity: Account | Table: S_ORG_EXT" is the right
+        unit to retrieve but too terse to answer from, so its neighbours are
+        fetched into ``context_text`` for the answering prompt. The chunk's own
+        content is left untouched so citations stay precise.
+        """
+        wanted: set[str] = set()
+        for result in results:
+            if len((result.get("content") or "").split()) > CONTEXT_EXPANSION_MAX_WORDS:
+                continue
+            metadata = result.get("metadata") or {}
+            wanted.update(
+                value
+                for value in (
+                    metadata.get("prev_chunk_id"),
+                    metadata.get("next_chunk_id"),
+                )
+                if value
+            )
+
+        if not wanted:
+            return
+
+        sql = NEIGHBOUR_SQL.format(table=CHUNKS_TABLE)
+        conn = connect(self.db_config)
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+                cur.execute(sql, {"ids": list(wanted)})
+                neighbours = {str(row["id"]): row for row in cur.fetchall()}
+        except Exception as exc:
+            logger.warning("Context expansion failed: %s", exc)
+            return
+        finally:
+            conn.close()
+
+        for result in results:
+            if len((result.get("content") or "").split()) > CONTEXT_EXPANSION_MAX_WORDS:
+                continue
+            metadata = result.get("metadata") or {}
+            parts = [
+                neighbours[key]["content"]
+                for key in (
+                    metadata.get("prev_chunk_id"),
+                    metadata.get("next_chunk_id"),
+                )
+                if key in neighbours and neighbours[key]["content"]
+            ]
+            if parts:
+                result["context_text"] = "\n\n".join(parts)

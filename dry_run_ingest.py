@@ -22,7 +22,7 @@ import fitz
 from pdf_ingestion.chunker import chunk_elements, estimate_tokens
 from pdf_ingestion.config import ingestion_config
 from pdf_ingestion.identifiers import flatten_identifiers
-from pdf_ingestion.parser import parse_pdf, profile_font_sizes
+from pdf_ingestion.parser import parse_document, profile_font_sizes
 from pdf_ingestion.semantic_text import build_semantic_text
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -36,6 +36,12 @@ MIN_DISTINCT_SECTIONS = 2
 MIN_HEADING_LEVELS = 2
 MAX_MIDWORD_RATIO = 0.05
 MIN_IDENTIFIER_COVERAGE = 0.95
+
+# A title shorter than this is a brand line, not a document name.
+MIN_TITLE_CHARS = 10
+
+# Sampled chunks that must trace back to the page they cite.
+MIN_PAGE_FIDELITY = 0.95
 
 
 def underscore_identifier_recall(pdf: Path, chunks: list[dict]) -> tuple[int, float]:
@@ -62,13 +68,68 @@ def underscore_identifier_recall(pdf: Path, chunks: list[dict]) -> tuple[int, fl
     return len(expected), found / len(expected)
 
 
+def page_fidelity(pdf: Path, chunks: list[dict], sample: int = 120) -> float:
+    """
+    Share of sampled chunks whose text really is on the page they cite.
+
+    Chunk text is normalised and table rows are relabelled, so a verbatim
+    comparison is impossible; instead the chunk's distinctive long words must
+    appear in the recorded page's raw text. This is what catches a chunk
+    attributed to the wrong page or carrying text the PDF never contained.
+    """
+    if not chunks:
+        return 1.0
+
+    step = max(1, len(chunks) // sample)
+    picked = chunks[::step][:sample]
+
+    doc = fitz.open(str(pdf))
+    page_text: dict[int, str] = {}
+    checked = passed = 0
+
+    try:
+        for chunk in picked:
+            page = chunk.get("page_number")
+            if not page or page > len(doc):
+                continue
+
+            words = [w.strip(".,:;()[]{}|\"'") for w in chunk["content"].split()]
+            distinctive = [w for w in words if len(w) >= 6 and w.isalnum()][:6]
+            if len(distinctive) < 2:
+                continue
+
+            # Tables and sections can straddle a page break, so the preceding
+            # and following pages count as the same location.
+            haystack = ""
+            for number in (page - 1, page, page + 1):
+                if 1 <= number <= len(doc):
+                    if number not in page_text:
+                        page_text[number] = doc[number - 1].get_text()
+                    haystack += page_text[number]
+
+            found = sum(1 for word in distinctive if word in haystack)
+            checked += 1
+            if found / len(distinctive) >= 0.8:
+                passed += 1
+    finally:
+        doc.close()
+
+    return passed / checked if checked else 1.0
+
+
 def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
     doc = fitz.open(str(pdf))
     profile = profile_font_sizes(doc)
     doc.close()
 
-    elements = parse_pdf(pdf)
-    chunks = chunk_elements(elements, doc_id=pdf.stem, config=ingestion_config)
+    parsed = parse_document(pdf)
+    elements = parsed["elements"]
+    chunks = chunk_elements(
+        elements,
+        doc_id=pdf.stem,
+        config=ingestion_config,
+        document=parsed["document"],
+    )
 
     # A chunk that starts lowercase is not necessarily broken: API docs are
     # full of camelCase identifiers like sObject and allOrNone. A genuine
@@ -102,7 +163,25 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
     tokens = sorted(estimate_tokens(c["content"]) for c in chunks)
     id_total, id_recall = underscore_identifier_recall(pdf, chunks)
 
+    document = parsed["document"]
+    titled = sum(
+        1 for c in chunks if c["structural_meta"].get("document_title")
+    )
+    boiler = sum(1 for c in chunks if c["structural_meta"].get("is_boilerplate"))
+    linked = sum(
+        1
+        for c in chunks
+        if c["structural_meta"].get("prev_ordinal") is not None
+        or c["structural_meta"].get("next_ordinal") is not None
+    )
+
     stats = {
+        "title": document["title"],
+        "cover_date": document.get("cover_date"),
+        "titled_share": titled / max(len(chunks), 1),
+        "boilerplate": boiler,
+        "linked_share": linked / max(len(chunks), 1),
+        "page_fidelity": page_fidelity(pdf, chunks),
         "file": pdf.name,
         "pages": len(fitz.open(str(pdf))),
         "elements": len(elements),
@@ -130,6 +209,14 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
     if id_total and id_recall < MIN_IDENTIFIER_COVERAGE:
         problems.append(
             f"only {id_recall:.1%} of {id_total} underscore identifiers survived"
+        )
+    if titled != len(chunks):
+        problems.append(f"{len(chunks) - titled} chunks carry no document title")
+    if len(document["title"]) < MIN_TITLE_CHARS:
+        problems.append(f"inferred title too thin: {document['title']!r}")
+    if stats["page_fidelity"] < MIN_PAGE_FIDELITY:
+        problems.append(
+            f"only {stats['page_fidelity']:.1%} of sampled chunks trace to their page"
         )
     if not chunks:
         problems.append("no chunks produced")
@@ -164,8 +251,11 @@ def main() -> int:
             f"{stats['midword_ratio']:6.1%} midword  "
             f"{stats['table_objects']:6} tables  "
             f"{stats['median_tokens']:4} tok  "
-            f"id-recall {stats['identifier_recall']:6.1%}"
+            f"id-recall {stats['identifier_recall']:6.1%}  "
+            f"boiler {stats['boilerplate']:4}  "
+            f"page-fidelity {stats['page_fidelity']:6.1%}"
         )
+        print(f"{'':38} title: {stats['title']!r} date={stats['cover_date']!r}")
 
         if args.dump:
             dump[pdf.name] = [
@@ -178,6 +268,7 @@ def main() -> int:
                     "page_number": c["page_number"],
                     "stable_path": c["stable_path"],
                     "identifiers": flatten_identifiers(c["identifiers"]),
+                    "metadata": c["structural_meta"],
                     "content": c["content"],
                     "semantic_text": build_semantic_text(c, None, pdf.name),
                 }
