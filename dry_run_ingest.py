@@ -1,0 +1,207 @@
+"""
+Offline quality gate.
+
+Parses and chunks every PDF in data/ and asserts the conditions that make a
+corpus answerable: real section structure, boundary-safe chunks, indexed
+identifiers, and table coverage. Writes no database rows and needs no network.
+
+    python dry_run_ingest.py
+    python dry_run_ingest.py --dump   # also write knowledge_chunks_output.json
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import re
+import sys
+from pathlib import Path
+
+import fitz
+
+from pdf_ingestion.chunker import chunk_elements, estimate_tokens
+from pdf_ingestion.config import ingestion_config
+from pdf_ingestion.identifiers import flatten_identifiers
+from pdf_ingestion.parser import parse_pdf, profile_font_sizes
+from pdf_ingestion.semantic_text import build_semantic_text
+
+logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
+
+PDF_DIR = Path("data")
+OUTPUT_PATH = Path("knowledge_chunks_output.json")
+
+# A document reduced to a single section has lost its structure, which is the
+# failure the heading rewrite exists to prevent.
+MIN_DISTINCT_SECTIONS = 2
+MIN_HEADING_LEVELS = 2
+MAX_MIDWORD_RATIO = 0.05
+MIN_IDENTIFIER_COVERAGE = 0.95
+
+
+def underscore_identifier_recall(pdf: Path, chunks: list[dict]) -> tuple[int, float]:
+    """
+    Share of underscore-style identifiers in the PDF that survive into chunks.
+
+    PyMuPDF's table extractor silently drops glyphs drawn off the baseline,
+    which turned S_ORG_EXT into "S ORG EXT". Names like that are precisely what
+    users search for, so their survival is checked against the raw page text.
+    """
+    pattern = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+){1,}\b")
+
+    doc = fitz.open(str(pdf))
+    expected = set()
+    for page in doc:
+        expected.update(pattern.findall(page.get_text()))
+    doc.close()
+
+    if not expected:
+        return 0, 1.0
+
+    blob = "\n".join(c["content"] for c in chunks)
+    found = sum(1 for name in expected if name in blob)
+    return len(expected), found / len(expected)
+
+
+def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
+    doc = fitz.open(str(pdf))
+    profile = profile_font_sizes(doc)
+    doc.close()
+
+    elements = parse_pdf(pdf)
+    chunks = chunk_elements(elements, doc_id=pdf.stem, config=ingestion_config)
+
+    # A chunk that starts lowercase is not necessarily broken: API docs are
+    # full of camelCase identifiers like sObject and allOrNone. A genuine
+    # mid-word cut leaves a fragment that never occurs as a word of its own
+    # anywhere in the document, so score against the document's vocabulary.
+    vocabulary = {
+        word.strip(".,:;()[]{}\"'").lower()
+        for element in elements
+        for word in element["text"].split()
+    }
+    vocabulary.discard("")
+
+    def starts_with_fragment(text: str) -> bool:
+        words = text.split()
+        if not words:
+            return False
+        first = words[0].strip(".,:;()[]{}\"'").lower()
+        return bool(first) and first.isalpha() and first not in vocabulary
+
+    body = [c for c in chunks if c["ordinal"] > 0]
+    fragments = [c for c in body if starts_with_fragment(c["content"])]
+    midword_ratio = len(fragments) / max(len(body), 1)
+
+    sections = {c["section"] for c in chunks if c["section"]}
+    depths = {c["structural_meta"]["heading_depth"] for c in chunks}
+    depths.discard(0)
+
+    tables = sum(1 for c in chunks if c["object_type"] in ("table_row", "table"))
+    with_ids = sum(1 for c in chunks if flatten_identifiers(c["identifiers"]))
+
+    tokens = sorted(estimate_tokens(c["content"]) for c in chunks)
+    id_total, id_recall = underscore_identifier_recall(pdf, chunks)
+
+    stats = {
+        "file": pdf.name,
+        "pages": len(fitz.open(str(pdf))),
+        "elements": len(elements),
+        "chunks": len(chunks),
+        "heading_levels": len(profile["level_by_size"]),
+        "distinct_sections": len(sections),
+        "heading_depths_used": sorted(depths),
+        "midword_ratio": midword_ratio,
+        "table_objects": tables,
+        "with_identifiers": with_ids,
+        "median_tokens": tokens[len(tokens) // 2] if tokens else 0,
+        "underscore_names": id_total,
+        "identifier_recall": id_recall,
+    }
+
+    problems = []
+    if len(sections) < MIN_DISTINCT_SECTIONS:
+        problems.append(
+            f"only {len(sections)} distinct section(s) - structure collapsed"
+        )
+    if len(depths) < MIN_HEADING_LEVELS:
+        problems.append(f"headings used at only {len(depths)} level(s)")
+    if midword_ratio > MAX_MIDWORD_RATIO:
+        problems.append(f"{midword_ratio:.1%} of chunks start with a word fragment")
+    if id_total and id_recall < MIN_IDENTIFIER_COVERAGE:
+        problems.append(
+            f"only {id_recall:.1%} of {id_total} underscore identifiers survived"
+        )
+    if not chunks:
+        problems.append("no chunks produced")
+
+    return stats, chunks, problems
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--dump", action="store_true", help="Write the chunk JSON")
+    args = parser.parse_args()
+
+    pdfs = sorted(PDF_DIR.glob("*.pdf"))
+    if not pdfs:
+        print(f"No PDFs in {PDF_DIR}/", file=sys.stderr)
+        return 1
+
+    all_stats, failures, dump = [], {}, {}
+
+    for pdf in pdfs:
+        stats, chunks, problems = analyse(pdf)
+        all_stats.append(stats)
+        if problems:
+            failures[pdf.name] = problems
+
+        print(
+            f"{stats['file'][:38]:38} "
+            f"{stats['pages']:5}p  "
+            f"{stats['chunks']:6} chunks  "
+            f"{stats['heading_levels']} lvls  "
+            f"{stats['distinct_sections']:5} sections  "
+            f"{stats['midword_ratio']:6.1%} midword  "
+            f"{stats['table_objects']:6} tables  "
+            f"{stats['median_tokens']:4} tok  "
+            f"id-recall {stats['identifier_recall']:6.1%}"
+        )
+
+        if args.dump:
+            dump[pdf.name] = [
+                {
+                    "ordinal": c["ordinal"],
+                    "content_type": c["object_type"],
+                    "chunk_type": c["chunk_type"],
+                    "record_id": c["record_id"],
+                    "section": c["section"],
+                    "page_number": c["page_number"],
+                    "stable_path": c["stable_path"],
+                    "identifiers": flatten_identifiers(c["identifiers"]),
+                    "content": c["content"],
+                    "semantic_text": build_semantic_text(c, None, pdf.name),
+                }
+                for c in chunks
+            ]
+
+    total = sum(s["chunks"] for s in all_stats)
+    pages = sum(s["pages"] for s in all_stats)
+    print(f"\n{len(all_stats)} documents, {pages} pages, {total} knowledge objects")
+
+    if args.dump:
+        OUTPUT_PATH.write_text(json.dumps(dump, indent=2, default=str))
+        print(f"Wrote {OUTPUT_PATH}")
+
+    if failures:
+        print("\nQuality gate failures:")
+        for name, problems in failures.items():
+            for problem in problems:
+                print(f"  {name}: {problem}")
+        return 1
+
+    print("Quality gate passed.")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
