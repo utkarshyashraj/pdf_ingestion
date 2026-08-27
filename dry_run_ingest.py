@@ -20,10 +20,16 @@ from pathlib import Path
 import fitz
 
 from pdf_ingestion.chunker import chunk_elements, estimate_tokens
-from pdf_ingestion.config import ingestion_config
+from pdf_ingestion.config import ingestion_config, ollama_config
 from pdf_ingestion.identifiers import flatten_identifiers
 from pdf_ingestion.parser import parse_document, profile_font_sizes
-from pdf_ingestion.semantic_text import build_semantic_text
+from pdf_ingestion.push_to_vectordb import (
+    DEFAULT_SOURCE,
+    build_chunk_rows,
+    document_keys,
+    merge_document_metadata,
+    parse_timestamp,
+)
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
 
@@ -42,6 +48,27 @@ MIN_TITLE_CHARS = 10
 
 # Sampled chunks that must trace back to the page they cite.
 MIN_PAGE_FIDELITY = 0.95
+
+# Every column of rag_knowledge_chunks the ingest is responsible for filling.
+# build_insert drops keys the table does not have, so a row builder that stops
+# emitting a column fails silently at write time; this makes it fail here.
+# created_at and tsv are absent on purpose: the database generates both.
+CHUNK_ROW_FIELDS = (
+    "id",
+    "source_id",
+    "document_id",
+    "record_id",
+    "content_type",
+    "chunk_type",
+    "content",
+    "semantic_text",
+    "raw_text",
+    "page_number",
+    "section",
+    "timestamp",
+    "metadata",
+    "embedding",
+)
 
 
 def underscore_identifier_recall(pdf: Path, chunks: list[dict]) -> tuple[int, float]:
@@ -117,19 +144,36 @@ def page_fidelity(pdf: Path, chunks: list[dict], sample: int = 120) -> float:
     return passed / checked if checked else 1.0
 
 
-def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
+def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
     doc = fitz.open(str(pdf))
     profile = profile_font_sizes(doc)
     doc.close()
 
     parsed = parse_document(pdf)
     elements = parsed["elements"]
+    source_id, document_id = document_keys(pdf, DEFAULT_SOURCE)
     chunks = chunk_elements(
         elements,
-        doc_id=pdf.stem,
+        doc_id=document_id,
         config=ingestion_config,
         document=parsed["document"],
     )
+
+    # The dump shows the rows a real ingest would write, so what is reviewed
+    # here is what lands in the table. Only the embedding is missing, since
+    # this run never contacts the embedding host.
+    doc_meta = merge_document_metadata(parsed["document"])
+    rows = build_chunk_rows(
+        chunks,
+        source_id=source_id,
+        document_id=document_id,
+        doc_meta=doc_meta,
+        file_path=pdf,
+        embedding_model=ollama_config.embedding_model,
+        doc_timestamp=parse_timestamp(doc_meta.get("effective_date")),
+    )
+    for row in rows:
+        row["metadata"] = json.loads(row["metadata"])
 
     # A chunk that starts lowercase is not necessarily broken: API docs are
     # full of camelCase identifiers like sObject and allOrNone. A genuine
@@ -221,7 +265,13 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[str]]:
     if not chunks:
         problems.append("no chunks produced")
 
-    return stats, chunks, problems
+    absent = sorted(
+        field for field in CHUNK_ROW_FIELDS for row in rows if field not in row
+    )
+    if absent:
+        problems.append(f"rows omit column(s): {', '.join(sorted(set(absent)))}")
+
+    return stats, chunks, rows, problems
 
 
 def main() -> int:
@@ -237,7 +287,7 @@ def main() -> int:
     all_stats, failures, dump = [], {}, {}
 
     for pdf in pdfs:
-        stats, chunks, problems = analyse(pdf)
+        stats, chunks, rows, problems = analyse(pdf)
         all_stats.append(stats)
         if problems:
             failures[pdf.name] = problems
@@ -258,22 +308,7 @@ def main() -> int:
         print(f"{'':38} title: {stats['title']!r} date={stats['cover_date']!r}")
 
         if args.dump:
-            dump[pdf.name] = [
-                {
-                    "ordinal": c["ordinal"],
-                    "content_type": c["object_type"],
-                    "chunk_type": c["chunk_type"],
-                    "record_id": c["record_id"],
-                    "section": c["section"],
-                    "page_number": c["page_number"],
-                    "stable_path": c["stable_path"],
-                    "identifiers": flatten_identifiers(c["identifiers"]),
-                    "metadata": c["structural_meta"],
-                    "content": c["content"],
-                    "semantic_text": build_semantic_text(c, None, pdf.name),
-                }
-                for c in chunks
-            ]
+            dump[pdf.name] = rows
 
     total = sum(s["chunks"] for s in all_stats)
     pages = sum(s["pages"] for s in all_stats)

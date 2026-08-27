@@ -65,11 +65,15 @@ python -m pdf_agent.cli ask "What changed in 26.6?" --json
 python -m pdf_agent.cli chat
 ```
 
-Inspect parsing and chunking without a database or embedding host:
+Inspect the rows an ingest would write, without a database or embedding host:
 
 ```bash
 python -m pdf_agent.cli inspect data/26.6_UPDATE.pdf --limit 5
 ```
+
+The output is the actual `rag_knowledge_chunks` rows, built by the same
+function the ingest uses, so ids and metadata match what gets stored. Only
+`embedding` is null, since filling it needs the embedding host.
 
 Add `--verbose` to any command for pipeline logging.
 

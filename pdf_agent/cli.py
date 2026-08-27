@@ -18,9 +18,17 @@ from pathlib import Path
 from pdf_agent.agent import AgentState, RAGAgent
 from pdf_agent.doctor import run_diagnostics
 from pdf_ingestion.chunker import chunk_elements
+from pdf_ingestion.config import ollama_config
 from pdf_ingestion.parser import parse_document
-from pdf_ingestion.push_to_vectordb import ingest_directory, ingest_pdf
-from pdf_ingestion.semantic_text import build_semantic_text
+from pdf_ingestion.push_to_vectordb import (
+    DEFAULT_SOURCE,
+    build_chunk_rows,
+    document_keys,
+    ingest_directory,
+    ingest_pdf,
+    merge_document_metadata,
+    parse_timestamp,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -60,34 +68,38 @@ def cmd_inspect(args: argparse.Namespace) -> int:
     path = Path(args.path)
     parsed = parse_document(path)
     elements = parsed["elements"]
-    chunks = chunk_elements(
-        elements, doc_id="inspect", document=parsed["document"]
+    document = parsed["document"]
+
+    source_id, document_id = document_keys(path, args.source)
+    chunks = chunk_elements(elements, doc_id=document_id, document=document)
+
+    # Rendering the rows the ingest would write, rather than a separate preview,
+    # keeps every column visible here as the schema grows. Only the embedding is
+    # absent, since it needs the embedding host.
+    doc_meta = merge_document_metadata(document)
+    rows = build_chunk_rows(
+        chunks,
+        source_id=source_id,
+        document_id=document_id,
+        doc_meta=doc_meta,
+        file_path=path,
+        embedding_model=ollama_config.embedding_model,
+        doc_timestamp=parse_timestamp(doc_meta.get("effective_date")),
     )
 
-    preview = []
-    for chunk in chunks[: args.limit]:
-        preview.append(
-            {
-                "ordinal": chunk["ordinal"],
-                "object_type": chunk["object_type"],
-                "chunk_type": chunk["chunk_type"],
-                "section": chunk["section"],
-                "page_number": chunk["page_number"],
-                "record_id": chunk["record_id"],
-                "identifiers": chunk["identifiers"],
-                "stable_path": chunk["stable_path"],
-                "content": chunk["content"],
-                "semantic_text": build_semantic_text(chunk, None, path.name),
-            }
-        )
+    for row in rows:
+        row["metadata"] = json.loads(row["metadata"])
 
     print(
         json.dumps(
             {
                 "file": path.name,
+                "document_title": document["title"],
                 "elements": len(elements),
                 "chunks": len(chunks),
-                "preview": preview,
+                "source_id": source_id,
+                "document_id": document_id,
+                "rows": rows[: args.limit],
             },
             indent=2,
             default=str,
@@ -176,14 +188,19 @@ def main() -> None:
 
     ingest = subparsers.add_parser("ingest", help="Ingest a PDF or a directory")
     ingest.add_argument("path")
-    ingest.add_argument("--source", default="pdf_uploads")
+    ingest.add_argument("--source", default=DEFAULT_SOURCE)
     ingest.set_defaults(func=cmd_ingest)
 
     inspect = subparsers.add_parser(
-        "inspect", help="Parse and chunk a PDF without writing anything"
+        "inspect", help="Show the rows an ingest would write, without writing them"
     )
     inspect.add_argument("path")
     inspect.add_argument("--limit", type=int, default=10)
+    inspect.add_argument(
+        "--source",
+        default=DEFAULT_SOURCE,
+        help="Source name, so the printed ids match the real ingest",
+    )
     inspect.set_defaults(func=cmd_inspect)
 
     ask = subparsers.add_parser("ask", help="Ask a single question")
