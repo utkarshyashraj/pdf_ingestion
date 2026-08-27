@@ -12,6 +12,7 @@ import logging
 import requests
 
 from pdf_ingestion.config import (
+    ENV_FILE,
     OllamaConfig,
     VectorDBConfig,
     ollama_config,
@@ -56,6 +57,25 @@ class CheckResult:
     def render(self) -> str:
         mark = "PASS" if self.ok else "FAIL"
         return f"[{mark}] {self.name}: {self.detail}"
+
+
+def check_config(db: VectorDBConfig, llm: OllamaConfig) -> list[CheckResult]:
+    """
+    Report where settings came from before anything tries to use them.
+
+    A missing .env is not an error, since real environment variables are a
+    valid way to configure this, but it is the first thing to rule out when
+    the checks below point at hosts you did not expect.
+    """
+    found = ENV_FILE.exists()
+    return [
+        CheckResult(
+            "configuration",
+            True,
+            f"{ENV_FILE} {'loaded' if found else 'not present, using environment and defaults'}"
+            f" -> db {db.host}:{db.port}/{db.dbname} as {db.user}, ollama {llm.base_url}",
+        )
+    ]
 
 
 def check_ollama(config: OllamaConfig) -> list[CheckResult]:
@@ -166,6 +186,6 @@ def run_diagnostics(
     db_config: VectorDBConfig | None = None,
     llm_config: OllamaConfig | None = None,
 ) -> list[CheckResult]:
-    return check_ollama(llm_config or ollama_config) + check_database(
-        db_config or vectordb_config
-    )
+    db = db_config or vectordb_config
+    llm = llm_config or ollama_config
+    return check_config(db, llm) + check_ollama(llm) + check_database(db)

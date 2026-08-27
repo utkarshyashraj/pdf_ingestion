@@ -19,6 +19,9 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     source_path   text UNIQUE NOT NULL,
     title         text,
     doc_meta_json jsonb DEFAULT '{}'::jsonb,
+    -- Optional mirror of doc_meta_json; the writer fills it when present and
+    -- skips it when the live table does not have the column.
+    metadata      jsonb DEFAULT '{}'::jsonb,
     created_at    timestamptz DEFAULT now()
 );
 
