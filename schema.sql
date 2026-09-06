@@ -1,4 +1,4 @@
--- Own VectorDB RAG schema for universal_ingestion.
+-- Own VectorDB RAG schema for pdf_ingestion.
 -- PostgreSQL + pgvector store used by ingest, hybrid retrieval, and the agent.
 -- Apply once against the target database:
 --   psql -h $VECTORDB_HOST -U $VECTORDB_USER -d $VECTORDB_NAME -f schema.sql
@@ -29,7 +29,7 @@ CREATE TABLE IF NOT EXISTS rag_documents (
 );
 
 -- Knowledge objects / chunks retrieved by hybrid search.
--- embedding uses Gemini text-embedding-004 (768 dimensions).
+-- embedding uses Gemini gemini-embedding-001 with outputDimensionality=768.
 CREATE TABLE IF NOT EXISTS rag_knowledge_chunks (
     id            text PRIMARY KEY,
     source_id     text REFERENCES rag_sources (id),

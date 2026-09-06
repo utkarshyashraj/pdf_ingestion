@@ -1,12 +1,12 @@
-# Universal Ingestion — Agentic RAG Over PDFs
+# PDF Ingestion — Agentic RAG Over PDFs
 
 Ingests PDFs into PostgreSQL + pgvector as structured knowledge objects, and
 answers questions using hybrid retrieval with clarification and citations.
 Uses the Gemini API for embeddings and generation, and stores vectors in our
 own VectorDB schema (`schema.sql`).
 
-Default Postgres host is `192.168.11.201`. Set `GEMINI_API_KEY` in `.env`, run
-`doctor`, apply `schema.sql`, ingest, and ask.
+Uses a local Postgres + pgvector database (`vectordb` on localhost). Set
+`GEMINI_API_KEY` in `.env`, run `doctor`, apply `schema.sql`, ingest, and ask.
 
 ## How it works
 
@@ -24,7 +24,7 @@ flowchart TD
     Rows --> Enrich[Add identifiers + semantic_text]
     Section --> Enrich
     Window --> Enrich
-    Enrich --> Embed[Gemini text-embedding-004]
+    Enrich --> Embed[Gemini gemini-embedding-001]
     Embed --> DB[(rag_knowledge_chunks)]
     Ask[Question] --> Hybrid[Vector + full-text, fused by RRF]
     DB --> Hybrid
@@ -62,40 +62,42 @@ whose indexed identifiers appear in the query are promoted.
 
 ## Prerequisites
 
-On the machine where you run this repo you need:
+This project uses **your own local** PostgreSQL + pgvector (not a shared LAN IP).
+
+You need:
 
 - Python 3.10+
-- Network reachability to `192.168.11.201` (or whatever you put in `.env`)
-- `git`, and optionally `psql` if you will apply the schema yourself
-
-On `192.168.11.201` (or your own hosts) you need:
+- Local PostgreSQL listening on `localhost:5432`
+- The `vector` / pgvector extension for your Postgres major version
+- Packages in `requirements.txt`
+- `GEMINI_API_KEY` in `.env`
 
 | Service | What must be true |
 |---|---|
-| PostgreSQL | Listening on port `5432`, database `vectordb` (or rename in `.env`), user/password matching `.env` |
-| pgvector | Extension available: `CREATE EXTENSION vector;` |
+| PostgreSQL | Database `vectordb` on localhost |
+| pgvector | `CREATE EXTENSION vector;` succeeds |
 | Schema | Tables from [schema.sql](schema.sql) created once |
 | Gemini API key | `GEMINI_API_KEY` set in `.env` |
-| Models | Defaults: `text-embedding-004` + `gemini-2.0-flash` (via Gemini API) |
+| Models | Defaults: `gemini-embedding-001` + `gemini-3.6-flash` |
 
-Quick reachability check from the new machine:
+One-time local DB setup:
 
 ```bash
-ping -c 2 192.168.11.201
-nc -zv 192.168.11.201 5432
+createdb -h localhost vectordb
+psql -h localhost -d vectordb -f schema.sql
+pg_isready -h localhost
+psql -h localhost -d vectordb -c '\dt'
 ```
 
-If those fail, fix network / firewall / VPN before debugging the Python side.
-This project assumes the shared Postgres host is already up; it does not install
-Postgres for you. Gemini is called over HTTPS with your API key.
+Gemini is called over HTTPS with your API key.
 
 ## Setup on a new machine
 
 ### 1. Clone and create a virtualenv
 
 ```bash
-git clone https://github.com/utkarshyashraj/universal_ingestion.git
-cd universal_ingestion
+git clone https://github.com/utkarshyashraj/pdf_ingestion.git
+cd pdf_ingestion
 
 python3 -m venv .venv
 source .venv/bin/activate          # Windows: .venv\Scripts\activate
@@ -111,17 +113,17 @@ cp .env.example .env
 Defaults already target the shared host. Edit only if credentials differ:
 
 ```bash
-# .env — defaults match 192.168.11.201
-VECTORDB_HOST=192.168.11.201
+# .env — defaults match localhost
+VECTORDB_HOST=localhost
 VECTORDB_PORT=5432
 VECTORDB_NAME=vectordb
-VECTORDB_USER=postgres
-VECTORDB_PASSWORD=postgres
+VECTORDB_USER=shubhangisingh
+VECTORDB_PASSWORD=
 
 GEMINI_API_KEY=your-key-here
 GEMINI_API_BASE=https://generativelanguage.googleapis.com/v1beta
-EMBEDDING_MODEL=text-embedding-004
-CHAT_MODEL=gemini-2.0-flash
+EMBEDDING_MODEL=gemini-embedding-001
+CHAT_MODEL=gemini-3.6-flash
 ```
 
 The project loads `.env` from the **repo root** automatically (via
@@ -141,14 +143,14 @@ If `vectordb` is empty or missing the RAG tables:
 
 ```bash
 # From a machine that can reach Postgres (often the new machine itself):
-psql -h 192.168.11.201 -U postgres -d vectordb -f schema.sql
+psql -h localhost -d vectordb -f schema.sql
 ```
 
 Create the database first if needed:
 
 ```bash
-psql -h 192.168.11.201 -U postgres -c "CREATE DATABASE vectordb;"
-psql -h 192.168.11.201 -U postgres -d vectordb -f schema.sql
+createdb -h localhost vectordb
+psql -h localhost -d vectordb -f schema.sql
 ```
 
 `CREATE EXTENSION vector` and all indexes are in `schema.sql`. Re-running it
@@ -162,8 +164,8 @@ exist; missing optional columns are skipped rather than failing.
 
 Defaults (override in `.env` if needed):
 
-- Embeddings: `text-embedding-004` → **768-dimensional** vectors
-- Chat: `gemini-2.0-flash`
+- Embeddings: `gemini-embedding-001` → **768-dimensional** vectors
+- Chat: `gemini-3.6-flash`
 
 That dimension must match `embedding vector(768)` in `schema.sql`. Changing
 the embedding model later requires altering the column and re-ingesting.
@@ -178,12 +180,12 @@ You want every line `PASS`. The first line shows where config came from and
 which hosts will be used, for example:
 
 ```text
-[PASS] configuration: .../.env loaded -> db 192.168.11.201:5432/vectordb as postgres, gemini key set
-[PASS] gemini reachable: https://generativelanguage.googleapis.com/v1beta / text-embedding-004
-[PASS] embedding model: text-embedding-004
-[PASS] chat model: gemini-2.0-flash
+[PASS] configuration: .../.env loaded -> db localhost:5432/vectordb as shubhangisingh, gemini key set
+[PASS] gemini reachable: https://generativelanguage.googleapis.com/v1beta / gemini-embedding-001
+[PASS] embedding model: gemini-embedding-001
+[PASS] chat model: gemini-3.6-flash
 [PASS] embedding dimensions: 768 (schema expects 768)
-[PASS] database reachable: 192.168.11.201:5432/vectordb
+[PASS] database reachable: localhost:5432/vectordb
 [PASS] pgvector extension: installed
 [PASS] table rag_sources: ...
 [PASS] table rag_documents: ...
@@ -244,15 +246,15 @@ All settings come from the environment / `.env`. See [.env.example](.env.example
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VECTORDB_HOST` | `192.168.11.201` | PostgreSQL host |
+| `VECTORDB_HOST` | `localhost` | PostgreSQL host |
 | `VECTORDB_PORT` | `5432` | PostgreSQL port |
 | `VECTORDB_NAME` | `vectordb` | Database name |
-| `VECTORDB_USER` | `postgres` | Database user |
-| `VECTORDB_PASSWORD` | `postgres` | Database password |
+| `VECTORDB_USER` | _(your OS user)_ | Database user |
+| `VECTORDB_PASSWORD` | _(empty for local trust)_ | Database password |
 | `GEMINI_API_KEY` | _(required)_ | Google AI Studio / Gemini API key |
 | `GEMINI_API_BASE` | `https://generativelanguage.googleapis.com/v1beta` | Gemini API base URL |
-| `EMBEDDING_MODEL` | `text-embedding-004` | 768-dim embedding model |
-| `CHAT_MODEL` | `gemini-2.0-flash` | Generation / metadata model |
+| `EMBEDDING_MODEL` | `gemini-embedding-001` | 768-dim embedding model |
+| `CHAT_MODEL` | `gemini-3.6-flash` | Generation / metadata model |
 | `CHUNK_SIZE_TOKENS` | `384` | Max tokens before a section is windowed |
 | `CHUNK_OVERLAP_TOKENS` | `64` | Overlap between windows |
 | `METADATA_MAX_TOKENS` | `4000` | Text sent to the metadata extractor |
@@ -299,7 +301,7 @@ missing an optional column writes fewer fields instead of failing.
 
 ## Development / offline checks
 
-These do **not** need `192.168.11.201`:
+These do **not** need a live database:
 
 ```bash
 python -m pytest tests/
@@ -335,7 +337,7 @@ pdf_ingestion/
   chunker.py            Elements to knowledge objects
   identifiers.py        Generic identifier extraction
   semantic_text.py      Enriched embedding string
-  embeddings.py         Gemini embeddings (text-embedding-004)
+  embeddings.py         Gemini embeddings (gemini-embedding-001)
   gemini_client.py      Gemini chat helper
   metadata_extractor.py Document metadata via the chat model
   db.py                 Connections, deterministic ids, adaptive inserts
@@ -362,7 +364,7 @@ The ingestion path is validated offline against the 7-document, 2,015-page
 corpus in `data/`: 12,619 knowledge objects, quality gate passing, near-100%
 page fidelity and identifier recall.
 
-On a machine that can reach `192.168.11.201`, the end-to-end path is:
+On this machine, the end-to-end path is:
 
 ```bash
 python -m pdf_agent.cli doctor
