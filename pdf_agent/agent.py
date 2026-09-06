@@ -9,12 +9,13 @@ import requests
 
 from pdf_agent.prompts import build_ambiguity_messages, build_synthesis_messages
 from pdf_ingestion.config import (
-    OllamaConfig,
+    GeminiConfig,
     VectorDBConfig,
-    ollama_config,
+    gemini_config,
     vectordb_config,
 )
-from pdf_ingestion.embeddings import NomicEmbedder
+from pdf_ingestion.embeddings import GeminiEmbedder
+from pdf_ingestion.gemini_client import call_gemini_chat
 from pdf_ingestion.identifiers import identifiers_in_query
 from pdf_ingestion.retrieve import KnowledgeRetriever
 
@@ -62,19 +63,11 @@ def _parse_json_from_llm(raw: str) -> dict:
 
 
 def _call_chat(
-    messages: list[dict], config: OllamaConfig, temperature: float = 0.0
+    messages: list[dict], config: GeminiConfig, temperature: float = 0.0
 ) -> str:
-    endpoint = f"{config.base_url}/api/chat"
-    payload = {
-        "model": config.chat_model,
-        "messages": messages,
-        "stream": False,
-        "format": "json",
-        "options": {"temperature": temperature},
-    }
-    response = requests.post(endpoint, json=payload, timeout=180)
-    response.raise_for_status()
-    return response.json().get("message", {}).get("content", "")
+    return call_gemini_chat(
+        messages, config, temperature=temperature, json_mode=True
+    )
 
 
 class RAGAgent:
@@ -89,13 +82,13 @@ class RAGAgent:
     def __init__(
         self,
         db_config: VectorDBConfig | None = None,
-        llm_config: OllamaConfig | None = None,
+        llm_config: GeminiConfig | None = None,
         top_k: int = 5,
     ):
         self.db_config = db_config or vectordb_config
-        self.llm_config = llm_config or ollama_config
+        self.llm_config = llm_config or gemini_config
         self.top_k = top_k
-        self.embedder = NomicEmbedder(self.llm_config)
+        self.embedder = GeminiEmbedder(self.llm_config)
         self.retriever = KnowledgeRetriever(
             db_config=self.db_config, embedder=self.embedder
         )
@@ -168,7 +161,7 @@ class RAGAgent:
         )
         try:
             analysis = _parse_json_from_llm(_call_chat(messages, self.llm_config))
-        except (requests.RequestException, json.JSONDecodeError, ValueError) as exc:
+        except (requests.RequestException, json.JSONDecodeError, ValueError, RuntimeError) as exc:
             logger.warning("Ambiguity detection unavailable (%s); proceeding", exc)
             analysis = {"is_ambiguous": False}
 
@@ -284,7 +277,7 @@ class RAGAgent:
         try:
             raw = _call_chat(messages, self.llm_config)
             answer = _parse_json_from_llm(raw)
-        except (requests.RequestException, json.JSONDecodeError, ValueError) as exc:
+        except (requests.RequestException, json.JSONDecodeError, ValueError, RuntimeError) as exc:
             logger.warning("Synthesis JSON unavailable (%s)", exc)
             answer = {
                 "answer": raw or f"Answer generation failed: {exc}",

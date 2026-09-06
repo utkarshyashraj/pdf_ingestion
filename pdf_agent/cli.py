@@ -18,7 +18,7 @@ from pathlib import Path
 from pdf_agent.agent import AgentState, RAGAgent
 from pdf_agent.doctor import run_diagnostics
 from pdf_ingestion.chunker import chunk_elements
-from pdf_ingestion.config import ollama_config
+from pdf_ingestion.config import gemini_config
 from pdf_ingestion.parser import parse_document
 from pdf_ingestion.push_to_vectordb import (
     DEFAULT_SOURCE,
@@ -83,7 +83,7 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         document_id=document_id,
         doc_meta=doc_meta,
         file_path=path,
-        embedding_model=ollama_config.embedding_model,
+        embedding_model=gemini_config.embedding_model,
         doc_timestamp=parse_timestamp(doc_meta.get("effective_date")),
     )
 
@@ -183,7 +183,7 @@ def main() -> None:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    doctor = subparsers.add_parser("doctor", help="Check Ollama and database readiness")
+    doctor = subparsers.add_parser("doctor", help="Check Gemini and database readiness")
     doctor.set_defaults(func=cmd_doctor)
 
     ingest = subparsers.add_parser("ingest", help="Ingest a PDF or a directory")

@@ -22,8 +22,8 @@ ENV_FILE = PROJECT_ROOT / ".env"
 # variables win, which keeps CI and container overrides working.
 load_dotenv(ENV_FILE, override=False)
 
-# Shared Postgres + Ollama host used by the team. Override in .env only when
-# pointing at a different machine.
+# Shared Postgres host used by the team. Override in .env only when pointing at
+# a different machine.
 DEFAULT_HOST = "192.168.11.201"
 
 
@@ -52,17 +52,25 @@ class VectorDBConfig(BaseModel):
         return f"postgresql://{self.user}:{self.password}@{self.host}:{self.port}/{self.dbname}"
 
 
-class OllamaConfig(BaseModel):
-    base_url: str = Field(
+class GeminiConfig(BaseModel):
+    """Google Gemini API settings for embeddings and chat."""
+
+    api_key: str = Field(
+        default_factory=lambda: os.getenv("GEMINI_API_KEY", "")
+    )
+    api_base: str = Field(
         default_factory=lambda: os.getenv(
-            "OLLAMA_BASE_URL", f"http://{DEFAULT_HOST}:11434"
+            "GEMINI_API_BASE",
+            "https://generativelanguage.googleapis.com/v1beta",
         )
     )
     embedding_model: str = Field(
-        default_factory=lambda: os.getenv("EMBEDDING_MODEL", "nomic-embed-text")
+        default_factory=lambda: os.getenv(
+            "EMBEDDING_MODEL", "text-embedding-004"
+        )
     )
     chat_model: str = Field(
-        default_factory=lambda: os.getenv("CHAT_MODEL", "llama3.2")
+        default_factory=lambda: os.getenv("CHAT_MODEL", "gemini-2.0-flash")
     )
 
 
@@ -82,5 +90,5 @@ class IngestionConfig(BaseModel):
 # .env is already visible. Call sites that need a different host after changing
 # os.environ should construct a fresh VectorDBConfig() themselves.
 vectordb_config = VectorDBConfig()
-ollama_config = OllamaConfig()
+gemini_config = GeminiConfig()
 ingestion_config = IngestionConfig()

@@ -6,7 +6,8 @@ import re
 
 import requests
 
-from pdf_ingestion.config import OllamaConfig, ollama_config
+from pdf_ingestion.config import GeminiConfig, gemini_config
+from pdf_ingestion.gemini_client import call_gemini_chat
 from pdf_ingestion.prompts import DOCUMENT_METADATA_SCHEMA, build_metadata_extraction_messages
 
 logger = logging.getLogger(__name__)
@@ -46,40 +47,30 @@ def _validate_metadata(meta: dict) -> dict:
 
 def extract_document_metadata(
     text: str,
-    llm_config: OllamaConfig | None = None,
+    llm_config: GeminiConfig | None = None,
     max_tokens: int = 4000,
 ) -> dict:
     """
-    Use llama3.2 via Ollama to extract document-level metadata.
+    Use Gemini to extract document-level metadata.
 
-    Truncates the input text to max_tokens, calls the chat completion
-    endpoint, and parses the JSON response against DOCUMENT_METADATA_SCHEMA.
+    Truncates the input text to max_tokens, calls generateContent,
+    and parses the JSON response against DOCUMENT_METADATA_SCHEMA.
     """
     if llm_config is None:
-        llm_config = ollama_config
+        llm_config = gemini_config
 
     truncated = _truncate_to_tokens(text, max_tokens)
     messages = build_metadata_extraction_messages(truncated)
 
-    endpoint = f"{llm_config.base_url}/api/chat"
-    payload = {
-        "model": llm_config.chat_model,
-        "messages": messages,
-        "stream": False,
-        "options": {"temperature": 0.0},
-    }
-
     try:
-        resp = requests.post(endpoint, json=payload, timeout=180)
-        resp.raise_for_status()
-        data = resp.json()
-
-        content = data.get("message", {}).get("content", "")
+        content = call_gemini_chat(
+            messages, llm_config, temperature=0.0, json_mode=True
+        )
         meta = _parse_json_from_llm(content)
         meta = _validate_metadata(meta)
         logger.info("Extracted metadata: document_type=%s", meta.get("document_type"))
         return meta
 
-    except (requests.RequestException, json.JSONDecodeError, ValueError) as exc:
+    except (requests.RequestException, json.JSONDecodeError, ValueError, RuntimeError) as exc:
         logger.error("Metadata extraction failed: %s", exc)
         return _validate_metadata({})

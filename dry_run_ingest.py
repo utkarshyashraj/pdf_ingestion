@@ -20,7 +20,7 @@ from pathlib import Path
 import fitz
 
 from pdf_ingestion.chunker import chunk_elements, estimate_tokens
-from pdf_ingestion.config import ingestion_config, ollama_config
+from pdf_ingestion.config import ingestion_config, gemini_config
 from pdf_ingestion.identifiers import flatten_identifiers
 from pdf_ingestion.parser import parse_document, profile_font_sizes
 from pdf_ingestion.push_to_vectordb import (
@@ -169,7 +169,7 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
         document_id=document_id,
         doc_meta=doc_meta,
         file_path=pdf,
-        embedding_model=ollama_config.embedding_model,
+        embedding_model=gemini_config.embedding_model,
         doc_timestamp=parse_timestamp(doc_meta.get("effective_date")),
     )
     for row in rows:

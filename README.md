@@ -2,11 +2,11 @@
 
 Ingests PDFs into PostgreSQL + pgvector as structured knowledge objects, and
 answers questions using hybrid retrieval with clarification and citations.
-Runs against Ollama for both embedding and generation.
+Uses the Gemini API for embeddings and generation, and stores vectors in our
+own VectorDB schema (`schema.sql`).
 
-Default hosts point at the shared machine `192.168.11.201` (Postgres + Ollama).
-On a new laptop or VM that can reach that host, clone, copy `.env`, run
-`doctor`, ingest, and ask — no code changes required.
+Default Postgres host is `192.168.11.201`. Set `GEMINI_API_KEY` in `.env`, run
+`doctor`, apply `schema.sql`, ingest, and ask.
 
 ## How it works
 
@@ -24,7 +24,7 @@ flowchart TD
     Rows --> Enrich[Add identifiers + semantic_text]
     Section --> Enrich
     Window --> Enrich
-    Enrich --> Embed[nomic-embed-text]
+    Enrich --> Embed[Gemini text-embedding-004]
     Embed --> DB[(rag_knowledge_chunks)]
     Ask[Question] --> Hybrid[Vector + full-text, fused by RRF]
     DB --> Hybrid
@@ -75,21 +75,19 @@ On `192.168.11.201` (or your own hosts) you need:
 | PostgreSQL | Listening on port `5432`, database `vectordb` (or rename in `.env`), user/password matching `.env` |
 | pgvector | Extension available: `CREATE EXTENSION vector;` |
 | Schema | Tables from [schema.sql](schema.sql) created once |
-| Ollama | Listening on port `11434` |
-| Models | `nomic-embed-text` and `llama3.2` pulled |
+| Gemini API key | `GEMINI_API_KEY` set in `.env` |
+| Models | Defaults: `text-embedding-004` + `gemini-2.0-flash` (via Gemini API) |
 
 Quick reachability check from the new machine:
 
 ```bash
 ping -c 2 192.168.11.201
 nc -zv 192.168.11.201 5432
-nc -zv 192.168.11.201 11434
-curl -s http://192.168.11.201:11434/api/tags | head
 ```
 
 If those fail, fix network / firewall / VPN before debugging the Python side.
-This project assumes the shared host is already up; it does not install
-Postgres or Ollama for you.
+This project assumes the shared Postgres host is already up; it does not install
+Postgres for you. Gemini is called over HTTPS with your API key.
 
 ## Setup on a new machine
 
@@ -120,9 +118,10 @@ VECTORDB_NAME=vectordb
 VECTORDB_USER=postgres
 VECTORDB_PASSWORD=postgres
 
-OLLAMA_BASE_URL=http://192.168.11.201:11434
-EMBEDDING_MODEL=nomic-embed-text
-CHAT_MODEL=llama3.2
+GEMINI_API_KEY=your-key-here
+GEMINI_API_BASE=https://generativelanguage.googleapis.com/v1beta
+EMBEDDING_MODEL=text-embedding-004
+CHAT_MODEL=gemini-2.0-flash
 ```
 
 The project loads `.env` from the **repo root** automatically (via
@@ -130,11 +129,10 @@ The project loads `.env` from the **repo root** automatically (via
 environment variables still override `.env`, which is what CI and containers
 need.
 
-If Postgres and Ollama run on the same laptop instead of `201`:
+If Postgres runs on the same laptop instead of `201`:
 
 ```bash
 VECTORDB_HOST=localhost
-OLLAMA_BASE_URL=http://localhost:11434
 ```
 
 ### 3. Apply the schema (once per database)
@@ -160,18 +158,15 @@ If the live database already has the tables from an earlier deploy, you do
 **not** need to recreate them. The writer only inserts into columns that
 exist; missing optional columns are skipped rather than failing.
 
-### 4. Pull Ollama models (once per Ollama host)
+### 4. Gemini models
 
-On the Ollama host (`192.168.11.201`):
+Defaults (override in `.env` if needed):
 
-```bash
-ollama pull nomic-embed-text
-ollama pull llama3.2
-```
+- Embeddings: `text-embedding-004` → **768-dimensional** vectors
+- Chat: `gemini-2.0-flash`
 
-`nomic-embed-text` produces **768-dimensional** vectors. That must match
-`embedding vector(768)` in `schema.sql`. Changing the embedding model later
-requires altering the column and re-ingesting the corpus.
+That dimension must match `embedding vector(768)` in `schema.sql`. Changing
+the embedding model later requires altering the column and re-ingesting.
 
 ### 5. Preflight — do this before ingesting
 
@@ -183,10 +178,10 @@ You want every line `PASS`. The first line shows where config came from and
 which hosts will be used, for example:
 
 ```text
-[PASS] configuration: .../.env loaded -> db 192.168.11.201:5432/vectordb as postgres, ollama http://192.168.11.201:11434
-[PASS] ollama reachable: http://192.168.11.201:11434
-[PASS] embedding model: nomic-embed-text available
-[PASS] chat model: llama3.2 available
+[PASS] configuration: .../.env loaded -> db 192.168.11.201:5432/vectordb as postgres, gemini key set
+[PASS] gemini reachable: https://generativelanguage.googleapis.com/v1beta / text-embedding-004
+[PASS] embedding model: text-embedding-004
+[PASS] chat model: gemini-2.0-flash
 [PASS] embedding dimensions: 768 (schema expects 768)
 [PASS] database reachable: 192.168.11.201:5432/vectordb
 [PASS] pgvector extension: installed
@@ -199,9 +194,9 @@ If something fails, fix that first. Typical causes:
 
 | Failure | What to do |
 |---|---|
-| `configuration` shows unexpected hosts | Edit `.env`, or unset shadowing env vars (`env \| grep VECTORDB` / `OLLAMA`) |
-| `ollama reachable` | Confirm Ollama is running on `201:11434` and this machine can route to it |
-| model `NOT PULLED` | `ollama pull nomic-embed-text` / `ollama pull llama3.2` on the Ollama host |
+| `configuration` shows unexpected hosts | Edit `.env`, or unset shadowing env vars (`env \| grep VECTORDB` / `GEMINI`) |
+| `gemini reachable` | Confirm `GEMINI_API_KEY` works against the Gemini API |
+| `GEMINI_API_KEY` missing | Copy `.env.example` to `.env` and set the key |
 | `database reachable` | Confirm Postgres is up, credentials in `.env`, and `pg_hba.conf` allows this client IP |
 | `pgvector extension` | `CREATE EXTENSION vector;` on `vectordb` |
 | missing tables | Apply `schema.sql` |
@@ -254,9 +249,10 @@ All settings come from the environment / `.env`. See [.env.example](.env.example
 | `VECTORDB_NAME` | `vectordb` | Database name |
 | `VECTORDB_USER` | `postgres` | Database user |
 | `VECTORDB_PASSWORD` | `postgres` | Database password |
-| `OLLAMA_BASE_URL` | `http://192.168.11.201:11434` | Ollama endpoint (scheme + host + port) |
-| `EMBEDDING_MODEL` | `nomic-embed-text` | 768-dim embedding model |
-| `CHAT_MODEL` | `llama3.2` | Generation model |
+| `GEMINI_API_KEY` | _(required)_ | Google AI Studio / Gemini API key |
+| `GEMINI_API_BASE` | `https://generativelanguage.googleapis.com/v1beta` | Gemini API base URL |
+| `EMBEDDING_MODEL` | `text-embedding-004` | 768-dim embedding model |
+| `CHAT_MODEL` | `gemini-2.0-flash` | Generation / metadata model |
 | `CHUNK_SIZE_TOKENS` | `384` | Max tokens before a section is windowed |
 | `CHUNK_OVERLAP_TOKENS` | `64` | Overlap between windows |
 | `METADATA_MAX_TOKENS` | `4000` | Text sent to the metadata extractor |
@@ -339,7 +335,8 @@ pdf_ingestion/
   chunker.py            Elements to knowledge objects
   identifiers.py        Generic identifier extraction
   semantic_text.py      Enriched embedding string
-  embeddings.py         Ollama embeddings with nomic task prefixes
+  embeddings.py         Gemini embeddings (text-embedding-004)
+  gemini_client.py      Gemini chat helper
   metadata_extractor.py Document metadata via the chat model
   db.py                 Connections, deterministic ids, adaptive inserts
   push_to_vectordb.py   Ingestion pipeline

@@ -6,7 +6,7 @@ version-scoped questions across near-identical releases, cross-document
 ambiguity between two different REST API guides, conceptual questions, and
 questions the corpus cannot answer.
 
-Requires the Ollama and PostgreSQL hosts to be reachable.
+Requires Gemini API access and the PostgreSQL host to be reachable.
 
     python query_harness.py              # retrieval only, fast
     python query_harness.py --agent      # also drive the full agent loop
@@ -18,8 +18,8 @@ import logging
 import sys
 
 from pdf_agent.agent import RAGAgent
-from pdf_ingestion.config import ollama_config, vectordb_config
-from pdf_ingestion.embeddings import NomicEmbedder
+from pdf_ingestion.config import gemini_config, vectordb_config
+from pdf_ingestion.embeddings import GeminiEmbedder
 from pdf_ingestion.retrieve import KnowledgeRetriever
 
 logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(name)s: %(message)s")
@@ -171,7 +171,7 @@ def main() -> int:
     parser.add_argument("--agent", action="store_true", help="Drive the agent loop too")
     args = parser.parse_args()
 
-    embedder = NomicEmbedder(ollama_config)
+    embedder = GeminiEmbedder(gemini_config)
     retriever = KnowledgeRetriever(db_config=vectordb_config, embedder=embedder)
 
     print("Retrieval:")

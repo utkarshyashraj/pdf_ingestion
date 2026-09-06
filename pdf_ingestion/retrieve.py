@@ -7,7 +7,7 @@ import psycopg2.extras
 
 from pdf_ingestion.config import VectorDBConfig, vectordb_config
 from pdf_ingestion.db import CHUNKS_TABLE, connect
-from pdf_ingestion.embeddings import NomicEmbedder
+from pdf_ingestion.embeddings import GeminiEmbedder
 from pdf_ingestion.identifiers import identifiers_in_query
 
 logger = logging.getLogger(__name__)
@@ -124,10 +124,10 @@ class KnowledgeRetriever:
     def __init__(
         self,
         db_config: VectorDBConfig | None = None,
-        embedder: NomicEmbedder | None = None,
+        embedder: GeminiEmbedder | None = None,
     ):
         self.db_config = db_config or vectordb_config
-        self.embedder = embedder or NomicEmbedder()
+        self.embedder = embedder or GeminiEmbedder()
 
     def list_documents(self) -> list[dict]:
         """

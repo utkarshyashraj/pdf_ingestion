@@ -1,9 +1,11 @@
--- Reference schema for the RAG store.
--- Mirrors the deployed rag_knowledge_chunks definition, including the
--- generated tsvector column that hybrid retrieval ranks against.
+-- Own VectorDB RAG schema for universal_ingestion.
+-- PostgreSQL + pgvector store used by ingest, hybrid retrieval, and the agent.
+-- Apply once against the target database:
+--   psql -h $VECTORDB_HOST -U $VECTORDB_USER -d $VECTORDB_NAME -f schema.sql
 
 CREATE EXTENSION IF NOT EXISTS vector;
 
+-- Provenance for ingested corpora (releases, product docs, etc.).
 CREATE TABLE IF NOT EXISTS rag_sources (
     id          text PRIMARY KEY,
     name        text UNIQUE NOT NULL,
@@ -12,6 +14,7 @@ CREATE TABLE IF NOT EXISTS rag_sources (
     created_at  timestamptz DEFAULT now()
 );
 
+-- One row per PDF / document file.
 CREATE TABLE IF NOT EXISTS rag_documents (
     id            text PRIMARY KEY,
     source_id     text REFERENCES rag_sources (id),
@@ -25,6 +28,8 @@ CREATE TABLE IF NOT EXISTS rag_documents (
     created_at    timestamptz DEFAULT now()
 );
 
+-- Knowledge objects / chunks retrieved by hybrid search.
+-- embedding uses Gemini text-embedding-004 (768 dimensions).
 CREATE TABLE IF NOT EXISTS rag_knowledge_chunks (
     id            text PRIMARY KEY,
     source_id     text REFERENCES rag_sources (id),

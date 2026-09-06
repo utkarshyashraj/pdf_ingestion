@@ -9,13 +9,11 @@ from __future__ import annotations
 
 import logging
 
-import requests
-
 from pdf_ingestion.config import (
     ENV_FILE,
-    OllamaConfig,
+    GeminiConfig,
     VectorDBConfig,
-    ollama_config,
+    gemini_config,
     vectordb_config,
 )
 from pdf_ingestion.db import (
@@ -25,7 +23,7 @@ from pdf_ingestion.db import (
     connect,
     writable_columns,
 )
-from pdf_ingestion.embeddings import EXPECTED_DIMENSIONS, NomicEmbedder
+from pdf_ingestion.embeddings import EXPECTED_DIMENSIONS, GeminiEmbedder
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +57,7 @@ class CheckResult:
         return f"[{mark}] {self.name}: {self.detail}"
 
 
-def check_config(db: VectorDBConfig, llm: OllamaConfig) -> list[CheckResult]:
+def check_config(db: VectorDBConfig, llm: GeminiConfig) -> list[CheckResult]:
     """
     Report where settings came from before anything tries to use them.
 
@@ -68,54 +66,53 @@ def check_config(db: VectorDBConfig, llm: OllamaConfig) -> list[CheckResult]:
     the checks below point at hosts you did not expect.
     """
     found = ENV_FILE.exists()
+    key_state = "set" if llm.api_key else "MISSING"
     return [
         CheckResult(
             "configuration",
-            True,
+            bool(llm.api_key),
             f"{ENV_FILE} {'loaded' if found else 'not present, using environment and defaults'}"
-            f" -> db {db.host}:{db.port}/{db.dbname} as {db.user}, ollama {llm.base_url}",
+            f" -> db {db.host}:{db.port}/{db.dbname} as {db.user}, "
+            f"gemini key {key_state}, embed={llm.embedding_model}, chat={llm.chat_model}",
         )
     ]
 
 
-def check_ollama(config: OllamaConfig) -> list[CheckResult]:
-    results = []
-    try:
-        response = requests.get(f"{config.base_url}/api/tags", timeout=10)
-        response.raise_for_status()
-        installed = {
-            model.get("name", "").split(":")[0]
-            for model in response.json().get("models", [])
-        }
-        results.append(
-            CheckResult("ollama reachable", True, f"{config.base_url}")
-        )
-
-        for label, model in (
-            ("embedding model", config.embedding_model),
-            ("chat model", config.chat_model),
-        ):
-            present = model.split(":")[0] in installed
-            results.append(
-                CheckResult(
-                    label,
-                    present,
-                    f"{model} {'available' if present else 'NOT PULLED — run: ollama pull ' + model}",
-                )
-            )
-    except requests.RequestException as exc:
+def check_gemini(config: GeminiConfig) -> list[CheckResult]:
+    results: list[CheckResult] = []
+    if not config.api_key:
         results.append(
             CheckResult(
-                "ollama reachable",
+                "gemini reachable",
                 False,
-                f"cannot reach {config.base_url} ({exc.__class__.__name__}). "
-                "Ingestion and querying both require this host.",
+                "GEMINI_API_KEY is empty — set it in .env before ingesting or querying",
             )
         )
         return results
 
     try:
-        dimensions = NomicEmbedder(config).probe()
+        dimensions = GeminiEmbedder(config).probe()
+        results.append(
+            CheckResult(
+                "gemini reachable",
+                True,
+                f"{config.api_base} / {config.embedding_model}",
+            )
+        )
+        results.append(
+            CheckResult(
+                "embedding model",
+                True,
+                config.embedding_model,
+            )
+        )
+        results.append(
+            CheckResult(
+                "chat model",
+                True,
+                config.chat_model,
+            )
+        )
         results.append(
             CheckResult(
                 "embedding dimensions",
@@ -124,7 +121,13 @@ def check_ollama(config: OllamaConfig) -> list[CheckResult]:
             )
         )
     except Exception as exc:
-        results.append(CheckResult("embedding dimensions", False, str(exc)))
+        results.append(
+            CheckResult(
+                "gemini reachable",
+                False,
+                f"Gemini probe failed ({exc.__class__.__name__}: {exc})",
+            )
+        )
 
     return results
 
@@ -184,8 +187,8 @@ def check_database(config: VectorDBConfig) -> list[CheckResult]:
 
 def run_diagnostics(
     db_config: VectorDBConfig | None = None,
-    llm_config: OllamaConfig | None = None,
+    llm_config: GeminiConfig | None = None,
 ) -> list[CheckResult]:
     db = db_config or vectordb_config
-    llm = llm_config or ollama_config
-    return check_config(db, llm) + check_ollama(llm) + check_database(db)
+    llm = llm_config or gemini_config
+    return check_config(db, llm) + check_gemini(llm) + check_database(db)

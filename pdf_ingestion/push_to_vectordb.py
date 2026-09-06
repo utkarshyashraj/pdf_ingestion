@@ -8,10 +8,10 @@ from pathlib import Path
 from pdf_ingestion.chunker import chunk_elements
 from pdf_ingestion.config import (
     IngestionConfig,
-    OllamaConfig,
+    GeminiConfig,
     VectorDBConfig,
     ingestion_config,
-    ollama_config,
+    gemini_config,
     vectordb_config,
 )
 from pdf_ingestion.db import (
@@ -23,7 +23,7 @@ from pdf_ingestion.db import (
     stable_id,
     writable_columns,
 )
-from pdf_ingestion.embeddings import NomicEmbedder
+from pdf_ingestion.embeddings import GeminiEmbedder
 from pdf_ingestion.identifiers import flatten_identifiers
 from pdf_ingestion.metadata_extractor import extract_document_metadata
 from pdf_ingestion.parser import parse_document
@@ -190,7 +190,7 @@ def ingest_pdf(
     file_path: str | Path,
     source_name: str = DEFAULT_SOURCE,
     db_config: VectorDBConfig | None = None,
-    llm_config: OllamaConfig | None = None,
+    llm_config: GeminiConfig | None = None,
     ing_config: IngestionConfig | None = None,
 ) -> dict:
     """
@@ -200,7 +200,7 @@ def ingest_pdf(
     the same file refreshes rows rather than duplicating them.
     """
     db_config = db_config or vectordb_config
-    llm_config = llm_config or ollama_config
+    llm_config = llm_config or gemini_config
     ing_config = ing_config or ingestion_config
 
     file_path = Path(file_path)
@@ -239,7 +239,7 @@ def ingest_pdf(
         doc_timestamp=doc_timestamp,
     )
 
-    embedder = NomicEmbedder(llm_config)
+    embedder = GeminiEmbedder(llm_config)
 
     conn = connect(db_config)
     try:
@@ -330,7 +330,7 @@ def ingest_directory(
     dir_path: str | Path,
     source_name: str = DEFAULT_SOURCE,
     db_config: VectorDBConfig | None = None,
-    llm_config: OllamaConfig | None = None,
+    llm_config: GeminiConfig | None = None,
     ing_config: IngestionConfig | None = None,
 ) -> list[dict]:
     """Ingest every PDF in a directory, isolating per-file failures."""
