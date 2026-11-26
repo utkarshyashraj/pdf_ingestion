@@ -45,16 +45,29 @@ def _validate_metadata(meta: dict) -> dict:
     return meta
 
 
+# A handful of short string fields: a few hundred output tokens, leaving the
+# rest of the budget for low-level thinking, which counts against it.
+METADATA_MAX_OUTPUT_TOKENS = 2048
+METADATA_THINKING_LEVEL = "low"
+# One attempt waits at most this long; a read timeout is not retried.
+METADATA_TIMEOUT_SECONDS = 60
+METADATA_RETRIES = 2
+
+
 def extract_document_metadata(
     text: str,
     llm_config: GeminiConfig | None = None,
     max_tokens: int = 4000,
+    report: dict | None = None,
 ) -> dict:
     """
     Use Gemini to extract document-level metadata.
 
     Truncates the input text to max_tokens, calls generateContent,
     and parses the JSON response against DOCUMENT_METADATA_SCHEMA.
+    Failure degrades to "unknown" fields; when ``report`` is given it
+    records ``status`` ("ok" or "failed") and, on failure, ``error``, so
+    the caller can say so instead of storing the placeholders silently.
     """
     if llm_config is None:
         llm_config = gemini_config
@@ -64,13 +77,28 @@ def extract_document_metadata(
 
     try:
         content = call_gemini_chat(
-            messages, llm_config, temperature=0.0, json_mode=True
+            messages,
+            llm_config,
+            temperature=0.0,
+            json_mode=True,
+            retries=METADATA_RETRIES,
+            timeout=METADATA_TIMEOUT_SECONDS,
+            max_output_tokens=METADATA_MAX_OUTPUT_TOKENS,
+            thinking_level=METADATA_THINKING_LEVEL,
+            retry_on_timeout=False,
         )
         meta = _parse_json_from_llm(content)
+        if not isinstance(meta, dict):
+            raise ValueError(f"metadata response is a {type(meta).__name__}, not an object")
         meta = _validate_metadata(meta)
         logger.info("Extracted metadata: document_type=%s", meta.get("document_type"))
+        if report is not None:
+            report["status"] = "ok"
         return meta
 
     except (requests.RequestException, json.JSONDecodeError, ValueError, RuntimeError) as exc:
         logger.error("Metadata extraction failed: %s", exc)
+        if report is not None:
+            report["status"] = "failed"
+            report["error"] = str(exc)
         return _validate_metadata({})

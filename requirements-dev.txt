@@ -1,0 +1,4 @@
+-r requirements.txt
+pytest>=8
+# FastAPI's TestClient, used by tests/test_rag_api.py.
+httpx>=0.28

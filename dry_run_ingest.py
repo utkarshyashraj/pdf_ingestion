@@ -21,7 +21,7 @@ import fitz
 
 from pdf_ingestion.chunker import chunk_elements, estimate_tokens
 from pdf_ingestion.config import ingestion_config, gemini_config
-from pdf_ingestion.identifiers import flatten_identifiers
+from pdf_ingestion.identifiers import extract_identifiers, flatten_identifiers
 from pdf_ingestion.parser import parse_document, profile_font_sizes
 from pdf_ingestion.push_to_vectordb import (
     DEFAULT_SOURCE,
@@ -48,6 +48,29 @@ MIN_TITLE_CHARS = 10
 
 # Sampled chunks that must trace back to the page they cite.
 MIN_PAGE_FIDELITY = 0.95
+
+# A table header holding a reference number or error code is a data row taken
+# for a header, and lends that identifier to every row beneath it. Tables
+# continued across a page break must never have one. Some remain where the
+# parser deliberately does not join a page break (columns misaligned beyond
+# tolerance, text between, or a source table already damaged by within-page
+# row wrapping); these ceilings, measured when continuation handling landed,
+# stop that residue growing. Documents not listed must have none.
+ID_SHAPED_HEADER_CEILING = {"26.5_UPDATE.pdf": 8, "26.6_UPDATE.pdf": 7}
+HEADER_ONLY_ID_ROW_CEILING = {"26.5_UPDATE.pdf": 50, "26.6_UPDATE.pdf": 42}
+
+# A continued-table record with no value in its key column (Reference, or the
+# first named column) is a fragment of another record that the continuation
+# logic failed to fold back. Two per update guide remain, both wrapped lines
+# whose Category also wraps (26.6 p102 and p119; 26.5 p91 and p108).
+EMPTY_KEY_RECORD_CEILING = {"26.5_UPDATE.pdf": 2, "26.6_UPDATE.pdf": 2}
+
+# Only documents whose tables lose their header at a page break are continued;
+# anywhere else a continued table means the logic fired where it should not.
+CONTINUED_DOCUMENTS = {"26.5_UPDATE.pdf", "26.6_UPDATE.pdf"}
+
+# A continuation's text may have been appended to a record a few pages back.
+CONTINUATION_LOOKBACK_PAGES = 5
 
 # Every column of rag_knowledge_chunks the ingest is responsible for filling.
 # build_insert drops keys the table does not have, so a row builder that stops
@@ -95,7 +118,87 @@ def underscore_identifier_recall(pdf: Path, chunks: list[dict]) -> tuple[int, fl
     return len(expected), found / len(expected)
 
 
-def page_fidelity(pdf: Path, chunks: list[dict], sample: int = 120) -> float:
+def inherited_headers(elements: list[dict]) -> dict[int, tuple[list[str], int]]:
+    """
+    For each page holding a continued table: the header it carries and the page that header is printed on.
+
+    A continued table has no header on its own page; the parser carries the
+    previous page's header across the break, possibly through a chain of
+    several pages, so the labels are printed where the chain began.
+    """
+    tables = [e for e in elements if e["element_type"] == "table"]
+    printed_on: dict[int, int] = {}
+    inherited: dict[int, tuple[list[str], int]] = {}
+    for index, element in enumerate(tables):
+        header = element["table"]["header"]
+        continued_from = element["table"].get("continued_from_page")
+        if not continued_from:
+            printed_on[id(element)] = element["page_number"]
+            continue
+        # The element it continues: the latest earlier table with the same header.
+        source = next(
+            (
+                t for t in reversed(tables[:index])
+                if t["page_number"] <= continued_from and t["table"]["header"] == header
+            ),
+            None,
+        )
+        origin = printed_on.get(id(source), continued_from) if source else continued_from
+        printed_on[id(element)] = origin
+        inherited[element["page_number"]] = (header, origin)
+    return inherited
+
+
+def chunk_traces_to_page(
+    chunk: dict,
+    text_of,
+    inherited: tuple[list[str], int] | None = None,
+) -> bool | None:
+    """
+    Whether a chunk's distinctive words are printed where it says they are, or None if it cannot be judged.
+
+    The chunk's first six long words must be found on its page or the pages
+    either side (tables and sections straddle page breaks). One narrow
+    allowance: in a continued table, a word of the header labels the parser
+    carried across the break may instead be found on the page that header is
+    printed on, because by design it is not printed on the continuation page.
+    The allowance applies only to chunks whose columns are exactly that
+    carried header, only to its label words, and only where those words
+    really appear on the header's page; content words get no such allowance.
+
+    ``text_of(page)`` returns a page's text, or "" outside the document.
+    """
+    page = chunk.get("page_number")
+    if not page:
+        return None
+    words = [w.strip(".,:;()[]{}|\"'") for w in chunk["content"].split()]
+    distinctive = [w for w in words if len(w) >= 6 and w.isalnum()][:6]
+    if len(distinctive) < 2:
+        return None
+
+    haystack = "".join(text_of(number) for number in (page - 1, page, page + 1))
+
+    label_words: set[str] = set()
+    header_page_text = ""
+    columns = (chunk.get("structural_meta") or {}).get("table_columns")
+    if inherited and columns == inherited[0]:
+        label_words = set(" ".join(inherited[0]).split())
+        header_page_text = text_of(inherited[1])
+
+    found = sum(
+        1
+        for word in distinctive
+        if word in haystack or (word in label_words and word in header_page_text)
+    )
+    return found / len(distinctive) >= 0.8
+
+
+def page_fidelity(
+    pdf: Path,
+    chunks: list[dict],
+    sample: int = 120,
+    elements: list[dict] | None = None,
+) -> float:
     """
     Share of sampled chunks whose text really is on the page they cite.
 
@@ -103,45 +206,135 @@ def page_fidelity(pdf: Path, chunks: list[dict], sample: int = 120) -> float:
     comparison is impossible; instead the chunk's distinctive long words must
     appear in the recorded page's raw text. This is what catches a chunk
     attributed to the wrong page or carrying text the PDF never contained.
+    ``elements`` lets continued tables' carried header labels be checked
+    against the page the header is printed on (see chunk_traces_to_page).
     """
     if not chunks:
         return 1.0
 
     step = max(1, len(chunks) // sample)
     picked = chunks[::step][:sample]
+    inherited = inherited_headers(elements) if elements else {}
 
     doc = fitz.open(str(pdf))
     page_text: dict[int, str] = {}
-    checked = passed = 0
 
+    def text_of(number: int) -> str:
+        if not 1 <= number <= len(doc):
+            return ""
+        if number not in page_text:
+            page_text[number] = doc[number - 1].get_text()
+        return page_text[number]
+
+    checked = passed = 0
     try:
         for chunk in picked:
             page = chunk.get("page_number")
             if not page or page > len(doc):
                 continue
-
-            words = [w.strip(".,:;()[]{}|\"'") for w in chunk["content"].split()]
-            distinctive = [w for w in words if len(w) >= 6 and w.isalnum()][:6]
-            if len(distinctive) < 2:
+            verdict = chunk_traces_to_page(chunk, text_of, inherited.get(page))
+            if verdict is None:
                 continue
-
-            # Tables and sections can straddle a page break, so the preceding
-            # and following pages count as the same location.
-            haystack = ""
-            for number in (page - 1, page, page + 1):
-                if 1 <= number <= len(doc):
-                    if number not in page_text:
-                        page_text[number] = doc[number - 1].get_text()
-                    haystack += page_text[number]
-
-            found = sum(1 for word in distinctive if word in haystack)
             checked += 1
-            if found / len(distinctive) >= 0.8:
-                passed += 1
+            passed += verdict
     finally:
         doc.close()
 
     return passed / checked if checked else 1.0
+
+
+def table_header_quality(elements: list[dict]) -> dict:
+    """
+    Tables whose header looks like data, and rows that inherit an identifier from it.
+
+    A row's identifier that appears in its header but in none of its own cells
+    came from the header, which is exactly the false match a mis-read header
+    produces at query time.
+    """
+    id_headers = continued_id_headers = header_only_rows = continued = 0
+    absorbed = empty_key_records = multi_reference_records = 0
+    for element in elements:
+        if element["element_type"] != "table":
+            continue
+        table = element["table"]
+        continued += bool(table.get("continued_from_page"))
+        absorbed += len(table.get("absorbed_fragments", []))
+        if table.get("continued_from_page"):
+            key = _key_column(table["header"])
+            if key is not None:
+                empty_key_records += sum(1 for row in table["rows"] if not row[key])
+                if table["header"][key].replace(" ", "").lower() == "reference":
+                    multi_reference_records += sum(
+                        1 for row in table["rows"] if len(REFERENCE.findall(row[key])) > 1
+                    )
+        found = extract_identifiers(" ".join(table["header"]))
+        if found.get("reference_number") or found.get("error_code"):
+            id_headers += 1
+            continued_id_headers += bool(table.get("continued_from_page"))
+        header_ids = set(flatten_identifiers(found))
+        if header_ids:
+            header_only_rows += sum(
+                1
+                for row in table["rows"]
+                if header_ids - set(flatten_identifiers(extract_identifiers(*row)))
+            )
+    return {
+        "continued_tables": continued,
+        "absorbed_fragments": absorbed,
+        "id_shaped_headers": id_headers,
+        "continued_id_shaped_headers": continued_id_headers,
+        "header_only_id_rows": header_only_rows,
+        "empty_key_records": empty_key_records,
+        "multi_reference_records": multi_reference_records,
+    }
+
+
+REFERENCE = re.compile(r"\b\d{6,12}\b")
+
+
+def _key_column(header: list[str]) -> int | None:
+    """The column identifying a record: Reference where the table has one, else the first named column."""
+    for index, label in enumerate(header):
+        if label.replace(" ", "").lower() == "reference":
+            return index
+    return next((index for index, label in enumerate(header) if label), None)
+
+
+def continuation_coverage(pdf: Path, elements: list[dict]) -> tuple[int, int]:
+    """
+    Words inside every continued table region, and how many the output lost.
+
+    A region is a table parsed as a continuation, or the tail of a record that
+    was appended to the previous page's table. Each word must survive in the
+    text of a table on that page or the few before it.
+    """
+    tables = [e for e in elements if e["element_type"] == "table"]
+    regions = []
+    for element in tables:
+        if element["table"].get("continued_from_page"):
+            regions.append((element["page_number"], element["bbox"]))
+        for fragment in element["table"].get("absorbed_fragments", []):
+            regions.append((fragment["page_number"], fragment["bbox"]))
+
+    doc = fitz.open(str(pdf))
+    total = lost = 0
+    try:
+        for page_number, bbox in regions:
+            tokens = set(
+                " ".join(
+                    t["text"]
+                    for t in tables
+                    if page_number - CONTINUATION_LOOKBACK_PAGES <= t["page_number"] <= page_number
+                ).split()
+            )
+            for word in doc[page_number - 1].get_text("words"):
+                cx, cy = (word[0] + word[2]) / 2, (word[1] + word[3]) / 2
+                if bbox[0] <= cx <= bbox[2] and bbox[1] <= cy <= bbox[3]:
+                    total += 1
+                    lost += word[4] not in tokens
+    finally:
+        doc.close()
+    return total, lost
 
 
 def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
@@ -225,7 +418,7 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
         "titled_share": titled / max(len(chunks), 1),
         "boilerplate": boiler,
         "linked_share": linked / max(len(chunks), 1),
-        "page_fidelity": page_fidelity(pdf, chunks),
+        "page_fidelity": page_fidelity(pdf, chunks, elements=elements),
         "file": pdf.name,
         "pages": len(fitz.open(str(pdf))),
         "elements": len(elements),
@@ -239,7 +432,11 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
         "median_tokens": tokens[len(tokens) // 2] if tokens else 0,
         "underscore_names": id_total,
         "identifier_recall": id_recall,
+        **table_header_quality(elements),
     }
+    stats["continuation_words"], stats["continuation_words_lost"] = continuation_coverage(
+        pdf, elements
+    )
 
     problems = []
     if len(sections) < MIN_DISTINCT_SECTIONS:
@@ -264,6 +461,36 @@ def analyse(pdf: Path) -> tuple[dict, list[dict], list[dict], list[str]]:
         )
     if not chunks:
         problems.append("no chunks produced")
+    if stats["continued_id_shaped_headers"]:
+        problems.append(
+            f"{stats['continued_id_shaped_headers']} continued table(s) inherited a header that is a data row"
+        )
+    if stats["continuation_words_lost"]:
+        problems.append(
+            f"{stats['continuation_words_lost']} of {stats['continuation_words']} words "
+            "in continued tables are missing from the output"
+        )
+    id_header_ceiling = ID_SHAPED_HEADER_CEILING.get(pdf.name, 0)
+    if stats["id_shaped_headers"] > id_header_ceiling:
+        problems.append(
+            f"{stats['id_shaped_headers']} table headers hold identifiers (ceiling {id_header_ceiling})"
+        )
+    row_ceiling = HEADER_ONLY_ID_ROW_CEILING.get(pdf.name, 0)
+    if stats["header_only_id_rows"] > row_ceiling:
+        problems.append(
+            f"{stats['header_only_id_rows']} rows inherit an identifier from their header (ceiling {row_ceiling})"
+        )
+    empty_key_ceiling = EMPTY_KEY_RECORD_CEILING.get(pdf.name, 0)
+    if stats["empty_key_records"] > empty_key_ceiling:
+        problems.append(
+            f"{stats['empty_key_records']} continued-table records have an empty key column "
+            f"(ceiling {empty_key_ceiling})"
+        )
+    if pdf.name not in CONTINUED_DOCUMENTS and (stats["continued_tables"] or stats["absorbed_fragments"]):
+        problems.append(
+            f"continuation logic fired ({stats['continued_tables']} tables, "
+            f"{stats['absorbed_fragments']} tails) in a document that repeats its headers"
+        )
 
     absent = sorted(
         field for field in CHUNK_ROW_FIELDS for row in rows if field not in row
@@ -306,6 +533,14 @@ def main() -> int:
             f"page-fidelity {stats['page_fidelity']:6.1%}"
         )
         print(f"{'':38} title: {stats['title']!r} date={stats['cover_date']!r}")
+        print(
+            f"{'':38} continued tables {stats['continued_tables']} (+{stats['absorbed_fragments']} tails), "
+            f"id-shaped headers {stats['id_shaped_headers']}, "
+            f"header-only-id rows {stats['header_only_id_rows']}, "
+            f"empty-key records {stats['empty_key_records']}, "
+            f"multi-reference records {stats['multi_reference_records']}, "
+            f"continuation words lost {stats['continuation_words_lost']}/{stats['continuation_words']}"
+        )
 
         if args.dump:
             dump[pdf.name] = rows

@@ -5,8 +5,9 @@ answers questions using hybrid retrieval with clarification and citations.
 Uses the Gemini API for embeddings and generation, and stores vectors in our
 own VectorDB schema (`schema.sql`).
 
-Uses a local Postgres + pgvector database (`vectordb` on localhost). Set
-`GEMINI_API_KEY` in `.env`, run `doctor`, apply `schema.sql`, ingest, and ask.
+Uses a local Postgres + pgvector database (`ragdb` on localhost, e.g. a
+Docker container). Fill in `.env`, apply `schema.sql`, run `doctor`, ingest,
+and ask.
 
 ## How it works
 
@@ -24,7 +25,7 @@ flowchart TD
     Rows --> Enrich[Add identifiers + semantic_text]
     Section --> Enrich
     Window --> Enrich
-    Enrich --> Embed[Gemini gemini-embedding-001]
+    Enrich --> Embed[Gemini gemini-embedding-2, 768 dims]
     Embed --> DB[(rag_knowledge_chunks)]
     Ask[Question] --> Hybrid[Vector + full-text, fused by RRF]
     DB --> Hybrid
@@ -67,6 +68,7 @@ This project uses **your own local** PostgreSQL + pgvector (not a shared LAN IP)
 You need:
 
 - Python 3.10+
+- Node.js 20+ (only for the MCP server)
 - Local PostgreSQL listening on `localhost:5432`
 - The `vector` / pgvector extension for your Postgres major version
 - Packages in `requirements.txt`
@@ -74,22 +76,14 @@ You need:
 
 | Service | What must be true |
 |---|---|
-| PostgreSQL | Database `vectordb` on localhost |
+| PostgreSQL | Database `ragdb` on localhost |
 | pgvector | `CREATE EXTENSION vector;` succeeds |
 | Schema | Tables from [schema.sql](schema.sql) created once |
 | Gemini API key | `GEMINI_API_KEY` set in `.env` |
-| Models | Defaults: `gemini-embedding-001` + `gemini-3.6-flash` |
+| Models | Set explicitly in `.env`: `gemini-embedding-2` + `gemini-3.8-flash` (no code defaults) |
 
-One-time local DB setup:
-
-```bash
-createdb -h localhost vectordb
-psql -h localhost -d vectordb -f schema.sql
-pg_isready -h localhost
-psql -h localhost -d vectordb -c '\dt'
-```
-
-Gemini is called over HTTPS with your API key.
+Gemini is called over HTTPS; the API key is sent in the `x-goog-api-key`
+header, never in a URL.
 
 ## Setup on a new machine
 
@@ -110,20 +104,20 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Defaults already target the shared host. Edit only if credentials differ:
+Then replace both `__FILL_ME__` values (`VECTORDB_PASSWORD`, `GEMINI_API_KEY`):
 
 ```bash
-# .env — defaults match localhost
+# .env — a local Postgres + pgvector container
 VECTORDB_HOST=localhost
 VECTORDB_PORT=5432
-VECTORDB_NAME=vectordb
-VECTORDB_USER=shubhangisingh
-VECTORDB_PASSWORD=
+VECTORDB_NAME=ragdb
+VECTORDB_USER=postgres
+VECTORDB_PASSWORD=__FILL_ME__
 
-GEMINI_API_KEY=your-key-here
+GEMINI_API_KEY=__FILL_ME__
 GEMINI_API_BASE=https://generativelanguage.googleapis.com/v1beta
-EMBEDDING_MODEL=gemini-embedding-001
-CHAT_MODEL=gemini-3.6-flash
+EMBEDDING_MODEL=gemini-embedding-2
+CHAT_MODEL=gemini-3.8-flash
 ```
 
 The project loads `.env` from the **repo root** automatically (via
@@ -131,44 +125,43 @@ The project loads `.env` from the **repo root** automatically (via
 environment variables still override `.env`, which is what CI and containers
 need.
 
-If Postgres runs on the same laptop instead of `201`:
-
-```bash
-VECTORDB_HOST=localhost
-```
+The database settings and both models have **no code defaults**. Anything
+unset, or still `__FILL_ME__`, fails with the variable's name instead of
+connecting to some default host or embedding with some default model.
 
 ### 3. Apply the schema (once per database)
 
-If `vectordb` is empty or missing the RAG tables:
+`schema.sql` creates the `vector` extension, the three tables and all
+indexes; re-running it is safe (`IF NOT EXISTS`). With the Postgres container
+running, apply it with the container's own `psql`:
 
 ```bash
-# From a machine that can reach Postgres (often the new machine itself):
-psql -h localhost -d vectordb -f schema.sql
+docker exec -i rag-postgres psql -U postgres -d ragdb -v ON_ERROR_STOP=1 < schema.sql
 ```
 
-Create the database first if needed:
+or, without `psql`, through the project's own connection settings:
 
 ```bash
-createdb -h localhost vectordb
-psql -h localhost -d vectordb -f schema.sql
+python -c "from pathlib import Path; from pdf_ingestion.db import connect; c = connect(); c.autocommit = True; c.cursor().execute(Path('schema.sql').read_text()); c.close()"
 ```
 
-`CREATE EXTENSION vector` and all indexes are in `schema.sql`. Re-running it
-is safe (`IF NOT EXISTS`).
-
-If the live database already has the tables from an earlier deploy, you do
-**not** need to recreate them. The writer only inserts into columns that
-exist; missing optional columns are skipped rather than failing.
+The writer only inserts into columns that exist; missing optional columns are
+skipped rather than failing.
 
 ### 4. Gemini models
 
-Defaults (override in `.env` if needed):
+Set both explicitly in `.env`:
 
-- Embeddings: `gemini-embedding-001` → **768-dimensional** vectors
-- Chat: `gemini-3.6-flash`
+- Embeddings: `gemini-embedding-2`, requested at **768 dimensions**
+  (`embedContentConfig.outputDimensionality`). It takes the retrieval role as a
+  text prefix rather than a task type, and returns normalised vectors.
+  `gemini-embedding-001` is also supported (task type sent, vectors
+  normalised client-side).
+- Chat: `gemini-3.8-flash` (document metadata and the CLI agent).
 
-That dimension must match `embedding vector(768)` in `schema.sql`. Changing
-the embedding model later requires altering the column and re-ingesting.
+The dimension must match `embedding vector(768)` in `schema.sql`. Vectors
+from different embedding models are incompatible: the whole index must come
+from one model, so changing it means re-embedding every document.
 
 ### 5. Preflight — do this before ingesting
 
@@ -176,32 +169,42 @@ the embedding model later requires altering the column and re-ingesting.
 python -m pdf_agent.cli doctor
 ```
 
-You want every line `PASS`. The first line shows where config came from and
-which hosts will be used, for example:
+You want every line `PASS`. `doctor` never writes or ingests. It checks, in
+order:
+- the configuration, naming any unset settings;
+- the database: reachability, pgvector, the tables, the live `embedding`
+  column's dimension, and the model behind any stored vectors;
+- both models, through the Gemini API's free `models.get`;
+- finally, only if all of that passed, **one** embedding call. It builds
+  requests exactly as ingestion and search do, and checks their dimension
+  against the column.
 
 ```text
-[PASS] configuration: .../.env loaded -> db localhost:5432/vectordb as shubhangisingh, gemini key set
-[PASS] gemini reachable: https://generativelanguage.googleapis.com/v1beta / gemini-embedding-001
-[PASS] embedding model: gemini-embedding-001
-[PASS] chat model: gemini-3.6-flash
-[PASS] embedding dimensions: 768 (schema expects 768)
-[PASS] database reachable: localhost:5432/vectordb
-[PASS] pgvector extension: installed
+[PASS] configuration: .../.env loaded -> db localhost:5432/ragdb as postgres, embed=gemini-embedding-2, chat=gemini-3.8-flash
+[PASS] database reachable: localhost:5432/ragdb
+[PASS] pgvector extension: installed (<version>)
 [PASS] table rag_sources: ...
 [PASS] table rag_documents: ...
 [PASS] table rag_knowledge_chunks: ...
+[PASS] embedding column: vector(768) (embedder writes 768)
+[PASS] stored embeddings: none yet; gemini-embedding-2 will fill the index
+[PASS] indexed chunks: 0 rows
+[PASS] model gemini-embedding-2: available; supports batchEmbedContents, embedContent
+[PASS] model gemini-3.8-flash: available; supports generateContent
+[PASS] embedding probe: gemini-embedding-2: document 768d, query 768d (column stores 768d)
 ```
 
 If something fails, fix that first. Typical causes:
 
 | Failure | What to do |
 |---|---|
-| `configuration` shows unexpected hosts | Edit `.env`, or unset shadowing env vars (`env \| grep VECTORDB` / `GEMINI`) |
-| `gemini reachable` | Confirm `GEMINI_API_KEY` works against the Gemini API |
-| `GEMINI_API_KEY` missing | Copy `.env.example` to `.env` and set the key |
-| `database reachable` | Confirm Postgres is up, credentials in `.env`, and `pg_hba.conf` allows this client IP |
-| `pgvector extension` | `CREATE EXTENSION vector;` on `vectordb` |
-| missing tables | Apply `schema.sql` |
+| `configuration` names settings | Set them in `.env`, or unset shadowing env vars (`env \| grep VECTORDB` / `GEMINI`) |
+| `database reachable` | Confirm the container is up (`docker ps`) and the credentials in `.env` |
+| `pgvector extension` / missing tables | Apply `schema.sql` |
+| `embedding column` not `vector(768)` | The schema does not match the embedder; do not ingest |
+| `stored embeddings` lists another model | The index was built with a different model; re-embedding is required |
+| `model …` HTTP 4xx | Wrong model name or key; check the model list in the Gemini API docs |
+| `embedding probe` | The message is the API's own; nothing was written |
 
 ### 6. Ingest PDFs
 
@@ -226,6 +229,74 @@ python -m pdf_agent.cli chat
 Ambiguous questions (for example two similar update guides) trigger a
 clarification turn before answering.
 
+### 8. Expose the knowledge base over MCP
+
+An MCP client (Claude Code, Claude Desktop, the MCP Inspector) reaches the
+index through two processes:
+
+```
+MCP client --stdio--> mcp-server/ (TypeScript) --HTTP, localhost--> rag_api/ (FastAPI) --> pdf_ingestion --> Postgres + Gemini
+```
+
+The TypeScript server is a protocol adapter only: it holds no database or
+Gemini credentials and never connects to either. Everything is read-only.
+
+Start the RAG API first, from the repository root, and leave it running:
+
+```bash
+python -m rag_api.app                       # http://127.0.0.1:8765, localhost only
+curl http://127.0.0.1:8765/v1/health        # "status": "ok" once the DB and key are in place
+```
+
+`RAG_API_PORT` changes the port. Interactive API docs are at
+`http://127.0.0.1:8765/docs`.
+
+Build the MCP server once:
+
+```bash
+cd mcp-server
+npm install
+npm run build
+```
+
+Then register it with your MCP client, which starts it on demand. For Claude
+Code, a project `.mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "pdf-knowledge": {
+      "command": "node",
+      "args": ["mcp-server/dist/index.js"],
+      "env": { "RAG_API_URL": "http://127.0.0.1:8765" }
+    }
+  }
+}
+```
+
+To try it without a client:
+
+```bash
+npx @modelcontextprotocol/inspector --cli node mcp-server/dist/index.js --method tools/list
+```
+
+| MCP tool / resource | Does |
+|---|---|
+| `search_knowledge(query, top_k=5, file_name?, version_label?, document_type?)` | Hybrid search; ranked candidates with raw scores, no relevance threshold |
+| `get_chunks(chunk_ids)` | Chunks by id, for reading evidence and following `prev_chunk_id` / `next_chunk_id` |
+| `trace_evidence(chunk_ids)` | Provenance per chunk: document, page range, section path, table structure, raw and normalised text, stored metadata, and previous/next chunks each with their own id and page |
+| `list_documents()` | Indexed documents with parsed titles and chunk counts |
+| `knowledge://documents` | The same catalog as a JSON resource |
+
+Search results do not inline neighbouring text; context is reached by id
+through `get_chunks` or `trace_evidence`, so every piece of evidence is
+attributable to a chunk and page. Only each chunk's own extracted text is
+stored, so whole-page text and page images are not available.
+
+`RAG_API_URL` (default `http://127.0.0.1:8765`) and `RAG_API_TIMEOUT_MS`
+(default 60000) are the server's only settings. If the API is not running,
+every tool returns an error saying so.
+
 ## Inspect without writing
 
 Parse and show the exact `rag_knowledge_chunks` rows an ingest would write
@@ -246,15 +317,15 @@ All settings come from the environment / `.env`. See [.env.example](.env.example
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `VECTORDB_HOST` | `localhost` | PostgreSQL host |
+| `VECTORDB_HOST` | _(required)_ | PostgreSQL host, e.g. `localhost` |
 | `VECTORDB_PORT` | `5432` | PostgreSQL port |
-| `VECTORDB_NAME` | `vectordb` | Database name |
-| `VECTORDB_USER` | _(your OS user)_ | Database user |
-| `VECTORDB_PASSWORD` | _(empty for local trust)_ | Database password |
+| `VECTORDB_NAME` | _(required)_ | Database name, e.g. `ragdb` |
+| `VECTORDB_USER` | _(required)_ | Database user |
+| `VECTORDB_PASSWORD` | _(empty: trust authentication)_ | Database password |
 | `GEMINI_API_KEY` | _(required)_ | Google AI Studio / Gemini API key |
 | `GEMINI_API_BASE` | `https://generativelanguage.googleapis.com/v1beta` | Gemini API base URL |
-| `EMBEDDING_MODEL` | `gemini-embedding-001` | 768-dim embedding model |
-| `CHAT_MODEL` | `gemini-3.6-flash` | Generation / metadata model |
+| `EMBEDDING_MODEL` | _(required)_ | `gemini-embedding-2` or `gemini-embedding-001`, requested at 768 dims |
+| `CHAT_MODEL` | _(required)_ | Generation / metadata model, e.g. `gemini-3.8-flash` |
 | `CHUNK_SIZE_TOKENS` | `384` | Max tokens before a section is windowed |
 | `CHUNK_OVERLAP_TOKENS` | `64` | Overlap between windows |
 | `METADATA_MAX_TOKENS` | `4000` | Text sent to the metadata extractor |
@@ -304,10 +375,16 @@ missing an optional column writes fewer fields instead of failing.
 These do **not** need a live database:
 
 ```bash
+pip install -r requirements-dev.txt
 python -m pytest tests/
 python dry_run_ingest.py            # exits non-zero on a regression
 python dry_run_ingest.py --dump     # also write knowledge_chunks_output.json
+(cd mcp-server && npm test)         # build, typecheck, MCP + client + stdio tests
 ```
+
+`tests/test_rag_api.py` covers the API contract with the retriever and
+database stubbed out. The MCP server's tests run it against a fake RAG API,
+including a check that its stdout carries nothing but JSON-RPC.
 
 `dry_run_ingest.py` reports section structure, heading depth, table coverage,
 token distribution, identifier recall, and page fidelity. It fails the build
@@ -337,7 +414,7 @@ pdf_ingestion/
   chunker.py            Elements to knowledge objects
   identifiers.py        Generic identifier extraction
   semantic_text.py      Enriched embedding string
-  embeddings.py         Gemini embeddings (gemini-embedding-001)
+  embeddings.py         Gemini embeddings (768-dim, per-model request contract)
   gemini_client.py      Gemini chat helper
   metadata_extractor.py Document metadata via the chat model
   db.py                 Connections, deterministic ids, adaptive inserts
@@ -348,13 +425,23 @@ pdf_agent/
   agent.py              Retrieve, clarify, synthesize
   doctor.py             Preflight checks
   cli.py                Command line entry point
+rag_api/
+  models.py             Request/response contract (Pydantic)
+  service.py            Read-only operations over KnowledgeRetriever and db
+  app.py                FastAPI app and entry point (localhost only)
+mcp-server/             TypeScript MCP server (stdio)
+  src/ragClient.ts      Typed, validated client for the RAG API
+  src/index.ts          Tools, resource, and entry point
+  test/                 Vitest suites
 tests/
   test_chunk_boundaries.py  Chunker boundary invariants
+  test_rag_api.py       RAG API contract
 dry_run_ingest.py       Offline corpus quality gate
 validate_sql.py         Database layer checks
 query_harness.py        Live retrieval and clarification tests
 schema.sql              Table definitions
 .env.example            Template for .env
+requirements-dev.txt    Test-only additions to requirements.txt
 data/                   Sample PDFs
 ```
 

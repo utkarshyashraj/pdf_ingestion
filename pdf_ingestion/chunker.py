@@ -478,6 +478,16 @@ def chunk_elements(
             continue
 
         if element.get("heading_level"):
+            # Headings with no body between them (a section title, then its
+            # first subsection; a title repeated at the top of the next page)
+            # carry forward into the section that follows. Flushed alone they
+            # make chunks of nothing but headings, which match broad queries
+            # on their wording and answer none of them. Their text stays in
+            # the following chunk, and the deepest heading anchors its path.
+            if buffer and all(item.get("heading_level") for item in buffer):
+                buffer.append(element)
+                anchor = element
+                continue
             chunks.extend(
                 _flush_section(buffer, anchor, len(chunks), doc_context, config)
             )

@@ -68,6 +68,34 @@ _COVER_DATE = re.compile(
 # Two detections covering this much of the same area are the same table.
 TABLE_DUPLICATE_OVERLAP = 0.7
 
+# A table cut by a page break is detected as two page-level tables. Documents
+# that do not repeat the header row leave the second half headerless, so its
+# first data row would otherwise become the header. Positions are fractions
+# of page height; the tolerance is in points.
+CONTINUATION_PREVIOUS_BOTTOM = 0.75
+CONTINUATION_CANDIDATE_TOP = 0.20
+CONTINUATION_ALIGN_TOLERANCE = 3.0
+
+# Share of a table's records that must fill a column for it to mark where a
+# record starts on the continuation page.
+RECORD_COLUMN_SHARE = 0.8
+
+# A header cell that is entirely a record value: one or more reference
+# numbers, or an error code with at least three parts (SBL-DAT-00144).
+_HEADER_REFERENCE_CELL = re.compile(r"\d{6,12}(?:\s+\d{6,12})*")
+
+# Folding sparse rows needs enough records for "typical" to mean something.
+SPARSE_FOLD_MIN_RECORDS = 3
+
+# Values of an identifying column (a reference number, a short code) are at
+# most this long; descriptions and names run longer or repeat.
+IDENTIFYING_VALUE_MAX_CHARS = 24
+_HEADER_ERROR_CODE_CELL = re.compile(r"[A-Z]{2,}(?:-[A-Z0-9]{2,}){2,3}")
+
+# Running headers and footers sit in these bands and do not separate tables.
+PAGE_HEADER_BAND = 0.08
+PAGE_FOOTER_BAND = 0.90
+
 
 def _round_size(size: float) -> float:
     return round(size, 1)
@@ -129,19 +157,25 @@ def _bbox_inside(inner: list[float], outer: list[float], tolerance: float = 2.0)
     )
 
 
-def _collapse_split_columns(grid: list[list[str]]) -> list[list[str]]:
+def _collapse_split_columns(
+    grid: list[list[str]],
+) -> tuple[list[list[str]], list[list[int]]]:
     """
     Merge adjacent columns that never hold competing values.
 
     These documents have no ruled lines, so column detection splits a single
     logical column into several phantom ones. Two adjacent columns that never
     both carry different non-empty values in the same row are one column.
+
+    Also returns, for each output column, the input columns it absorbed, so a
+    caller can recover where on the page each logical column lies.
     """
     if not grid:
-        return grid
+        return grid, []
 
     width = len(grid[0])
     merged = [[row[0]] for row in grid]
+    groups = [[0]]
     kept_source = 0
 
     for column in range(1, width):
@@ -153,12 +187,14 @@ def _collapse_split_columns(grid: list[list[str]]) -> list[list[str]]:
             for index, row in enumerate(grid):
                 merged[index].append(row[column])
             kept_source = column
+            groups.append([column])
         else:
             for index, row in enumerate(grid):
                 if row[column] and not merged[index][-1]:
                     merged[index][-1] = row[column]
+            groups[-1].append(column)
 
-    return merged
+    return merged, groups
 
 
 def _is_header_continuation(header: list[str], row: list[str]) -> bool:
@@ -189,25 +225,40 @@ def _normalize_table(raw_rows: list[list]) -> tuple[list[str], list[list[str]]]:
     columns are dropped, phantom splits collapsed, and a header that wrapped
     across physical rows is reassembled into one.
     """
+    header, rows, _columns = _normalize_table_columns(raw_rows)
+    return header, rows
+
+
+def _normalize_table_columns(
+    raw_rows: list[list],
+) -> tuple[list[str], list[list[str]], list[list[int]]]:
+    """
+    _normalize_table, also reporting the raw columns behind each output column.
+
+    The raw column indices let a continuation on the next page be lined up
+    with this table by position rather than by column count, which differs
+    between pages as phantom splits come and go.
+    """
     grid = [
         [(cell or "").strip().replace("\n", " ") for cell in row] for row in raw_rows
     ]
     grid = [row for row in grid if any(row)]
     if not grid:
-        return [], []
+        return [], [], []
 
     width = max(len(row) for row in grid)
     grid = [row + [""] * (width - len(row)) for row in grid]
 
     keep = [c for c in range(width) if any(row[c] for row in grid)]
     if not keep:
-        return [], []
+        return [], [], []
     grid = [[row[c] for c in keep] for row in grid]
 
-    grid = _collapse_split_columns(grid)
+    grid, groups = _collapse_split_columns(grid)
+    columns = [[keep[c] for c in group] for group in groups]
     grid = [row for row in grid if any(row)]
     if not grid:
-        return [], []
+        return [], [], []
 
     header_parts = [grid[0]]
     body_start = 1
@@ -229,7 +280,7 @@ def _normalize_table(raw_rows: list[list]) -> tuple[list[str], list[list[str]]]:
 
     data_rows = _merge_wrapped_rows([row for row in grid[body_start:] if any(row)])
 
-    return header, data_rows
+    return header, data_rows, columns
 
 
 def _merge_wrapped_rows(rows: list[list[str]]) -> list[list[str]]:
@@ -340,24 +391,633 @@ def _extract_cells(page: fitz.Page, table, words: list[tuple]) -> list[list[str]
     return grid or fallback
 
 
-def _extract_tables(page: fitz.Page, page_number: int) -> list[dict]:
-    elements = []
+def _raw_column_extents(table) -> list[tuple[float, float] | None]:
+    """Horizontal extent of each raw detected column, as the union of its cells."""
+    extents: list[tuple[float, float] | None] = []
+    for column in range(table.col_count):
+        boxes = [
+            row.cells[column]
+            for row in table.rows
+            if column < len(row.cells) and row.cells[column]
+        ]
+        extents.append(
+            (min(box[0] for box in boxes), max(box[2] for box in boxes)) if boxes else None
+        )
+    return extents
+
+
+def _raw_column_positions(table) -> list[tuple[float, float] | None]:
+    """
+    Where each raw column's cells typically sit, for placing its text.
+
+    A cell spanning several columns is reported under the first of them, so
+    the union of a column's cells can stretch across the whole table; the
+    position most of its cells share does not.
+    """
+    positions: list[tuple[float, float] | None] = []
+    for column in range(table.col_count):
+        seen = Counter(
+            (round(row.cells[column][0], 1), round(row.cells[column][2], 1))
+            for row in table.rows
+            if column < len(row.cells) and row.cells[column]
+        )
+        positions.append(seen.most_common(1)[0][0] if seen else None)
+    return positions
+
+
+def _outer_extents(
+    extents: list[tuple[float, float] | None],
+) -> list[tuple[float, float]]:
+    """
+    Raw column extents not nested inside another.
+
+    Column detection reports full-width cells plus sub-columns inside them
+    wherever text sits; the sub-columns depend on each page's text, but the
+    outer cells tile the table the same way on every page.
+    """
+    present = sorted({extent for extent in extents if extent})
+    return [
+        extent
+        for extent in present
+        if not any(
+            other != extent and other[0] - 0.5 <= extent[0] and extent[1] <= other[1] + 0.5
+            for other in present
+        )
+    ]
+
+
+def _column_spans(
+    header: list[str],
+    columns: list[list[int]],
+    extents: list[tuple[float, float] | None],
+    table_right: float,
+) -> list[tuple[float, float] | None]:
+    """
+    Horizontal extent of each named header column, partitioning the table.
+
+    Each named column starts at the outer cell holding the body of its
+    content (its widest raw column, since slivers of neighbouring cells are
+    often folded into a column) and runs to where the next named column
+    starts. Unnamed columns are phantom splits and get no span.
+    """
+    outer = _outer_extents(extents)
+    bodies: dict[int, tuple[float, float]] = {}
+    lefts: dict[int, float] = {}
+    for index, (label, group) in enumerate(zip(header, columns)):
+        boxes = [extents[c] for c in group if c < len(extents) and extents[c]]
+        if not label or not boxes:
+            continue
+        body = max(boxes, key=lambda box: box[1] - box[0])
+        bodies[index] = body
+        centre = (body[0] + body[1]) / 2
+        holder = next((cell for cell in outer if cell[0] <= centre <= cell[1]), None)
+        lefts[index] = holder[0] if holder else body[0]
+
+    # Two named columns inside one outer cell cannot be told apart by it.
+    if len(set(lefts.values())) != len(lefts):
+        lefts = {index: body[0] for index, body in bodies.items()}
+
+    ordered = sorted(lefts, key=lefts.get)
+    spans: list[tuple[float, float] | None] = [None] * len(header)
+    for position, index in enumerate(ordered):
+        right = lefts[ordered[position + 1]] if position + 1 < len(ordered) else table_right
+        spans[index] = (lefts[index], right)
+    return spans
+
+
+def _has_body_text(
+    page: fitz.Page, top: float, bottom: float, running_text: set[str]
+) -> bool:
+    """
+    Whether real content lies wholly between two heights on a page.
+
+    Page header and footer bands, running text, and bare page numbers are not
+    content: they sit on every page and do not separate one table from its
+    continuation. A figure is content.
+    """
+    height = page.rect.height
+    for block in page.get_text("dict")["blocks"]:
+        y0, y1 = block["bbox"][1], block["bbox"][3]
+        if y0 < top - 1 or y1 > bottom + 1:
+            continue
+        if y0 < PAGE_HEADER_BAND * height or y1 > PAGE_FOOTER_BAND * height:
+            continue
+        if block.get("type") == 1:
+            return True
+        if block.get("type") != 0:
+            continue
+        for line in block.get("lines", []):
+            text = "".join(span.get("text", "") for span in line.get("spans", [])).strip()
+            if text and text not in running_text and not text.isdigit():
+                return True
+    return False
+
+
+def _is_table_continuation(previous: dict | None, candidate: dict) -> bool:
+    """
+    Whether a table is the next-page half of the previous page's last table.
+
+    ``previous`` describes the previous page's lowest accepted table: bbox,
+    page_height, header, spans (per header column) and text_after.
+    ``candidate`` describes a table on this page: bbox, page_height,
+    is_first_on_page, boundaries (raw column edges), own_header (the header
+    normal parsing would give it), first_row (its first physical row, in the
+    previous header's columns) and text_before.
+
+    Every condition must hold. A table that repeats the previous header is
+    not treated as a continuation: normal parsing already reads it correctly.
+    """
+    if previous is None or not candidate["is_first_on_page"]:
+        return False
+    # A header holding a reference number or error code is itself a data row
+    # taken for a header; carrying it would spread the error to the next page.
+    if _header_looks_like_data(previous["header"]):
+        return False
+    if previous["bbox"][3] < CONTINUATION_PREVIOUS_BOTTOM * previous["page_height"]:
+        return False
+    if candidate["bbox"][1] > CONTINUATION_CANDIDATE_TOP * candidate["page_height"]:
+        return False
+    if previous["text_after"] or candidate["text_before"]:
+        return False
+
+    tolerance = CONTINUATION_ALIGN_TOLERANCE
+    if (
+        abs(previous["bbox"][0] - candidate["bbox"][0]) > tolerance
+        or abs(previous["bbox"][2] - candidate["bbox"][2]) > tolerance
+    ):
+        return False
+
+    # Unnamed columns are phantom splits that vary from page to page, so only
+    # the named columns' edges must reappear.
+    edges = sorted(
+        {
+            edge
+            for label, span in zip(previous["header"], previous["spans"])
+            if label and span
+            for edge in span
+        }
+    )
+    if not edges or not all(
+        any(abs(edge - boundary) <= tolerance for boundary in candidate["boundaries"])
+        for edge in edges
+    ):
+        return False
+
+    def labels(header: list[str]) -> list[str]:
+        return [label for label in header if label]
+
+    if labels(candidate["own_header"]) == labels(previous["header"]):
+        return False
+    return not _repeats_header(candidate["first_row"], previous["header"])
+
+
+def _header_looks_like_data(header: list[str]) -> bool:
+    """
+    Whether a header holds record values rather than labels.
+
+    A cell counts only when the whole cell is a value: one or more reference
+    numbers, or a multi-part error code such as SBL-DAT-00144. A label that
+    merely contains a number ("Max 1000000 rows") or a short standard name
+    ("ISO-8601", "UTF-16") is still a label.
+    """
+    return any(
+        _HEADER_REFERENCE_CELL.fullmatch(cell.strip()) or _HEADER_ERROR_CODE_CELL.fullmatch(cell.strip())
+        for cell in header
+        if cell
+    )
+
+
+def _repeats_header(first_row: list[str], header: list[str]) -> bool:
+    """
+    Whether a table's first row is the previous header printed again.
+
+    Header text wraps differently from page to page ("Limit Label" against
+    "Limit Label Analytics"), so a repeat is recognised when every value in
+    the row sits inside its column's label and most labels are matched.
+    """
+    named = [index for index, label in enumerate(header) if label]
+    if not first_row or not named:
+        return False
+    matched = 0
+    for index, cell in enumerate(first_row):
+        if not cell:
+            continue
+        label = header[index] if index < len(header) else ""
+        if not label or cell.lower() not in label.lower():
+            return False
+        matched += 1
+    return matched * 2 > len(named)
+
+
+def _carried_column(
+    centre: float, header: list[str], spans: list[tuple[float, float] | None]
+) -> int:
+    """The carried header column a raw column belongs to, preferring named ones."""
+    placed = [index for index, span in enumerate(spans) if span]
+    named = [index for index in placed if header[index]] or placed
+    containing = [index for index in named if spans[index][0] <= centre <= spans[index][1]]
+    if containing:
+        return max(containing, key=lambda index: spans[index][1] - spans[index][0])
+
+    def distance(index: int) -> float:
+        left, right = spans[index]
+        return min(abs(centre - left), abs(centre - right))
+
+    return min(named, key=distance)
+
+
+def _map_to_carried_columns(
+    raw_rows: list[list],
+    positions: list[tuple[float, float] | None],
+    header: list[str],
+    spans: list[tuple[float, float] | None],
+) -> tuple[list[list[str]], list[set[int]]]:
+    """
+    Re-express a continuation's raw cell grid in the carried header's columns.
+
+    Raw columns are assigned by the centre of their typical cell, so phantom
+    splits that differ between pages fold into the logical column they sit
+    inside.
+
+    Also returns, per row, the columns where two raw cells overlapped, one
+    containing the other: an outer cell spanning several lines alongside a
+    phantom sub-column holding one of those lines. Only there can a wrapped
+    row below repeat text already in the record.
+    """
+    targets = [
+        _carried_column((position[0] + position[1]) / 2, header, spans) if position else None
+        for position in positions
+    ]
+    mapped: list[list[str]] = []
+    spanned: list[set[int]] = []
+    for raw_row in raw_rows:
+        row = [""] * len(header)
+        overlapped: set[int] = set()
+        for position, cell in enumerate(raw_row):
+            value = (cell or "").strip().replace("\n", " ")
+            target = targets[position] if position < len(targets) else None
+            if not value or target is None:
+                continue
+            current = row[target]
+            # A phantom split often repeats its neighbour's text verbatim.
+            if not current:
+                row[target] = value
+            elif current in value:
+                row[target] = value
+                overlapped.add(target)
+            elif value in current:
+                overlapped.add(target)
+            else:
+                row[target] = f"{current} {value}"
+        if any(row):
+            mapped.append(row)
+            spanned.append(overlapped)
+    return mapped, spanned
+
+
+def _record_columns(
+    header: list[str], records: list[list[str]], rows: list[list[str]]
+) -> list[int]:
+    """
+    Named columns that mark the start of a record.
+
+    A row that fills them all starts a record; one that does not is wrapped
+    overflow. Candidates are the columns (nearly) every existing record
+    fills, which needs no knowledge of which column is the key; "nearly"
+    tolerates the odd record already damaged by within-page wrapping. With
+    only a record or two to go on, an optional column (one filled in only
+    some records) can pass that test, so a column the continuation fills far
+    less often than the other candidates is dropped: it cannot mark every
+    record.
+    """
+    named = [index for index, label in enumerate(header) if label]
+    candidates = [
+        index
+        for index in named
+        if records
+        and sum(1 for record in records if index < len(record) and record[index])
+        >= RECORD_COLUMN_SHARE * len(records)
+    ]
+    if len(candidates) > 1 and rows:
+        counts = {index: sum(1 for row in rows if row[index]) for index in candidates}
+        # The lower median: columns that wrap (a long description, a product
+        # name over several lines) are filled on more rows than there are
+        # records, and an upper median would land on one of them and make a
+        # key column such as Reference look sparse.
+        typical = sorted(counts.values())[(len(counts) - 1) // 2]
+        candidates = [index for index in candidates if counts[index] * 2 >= typical]
+    return candidates or named[:1]
+
+
+def _find_words(text: str, phrase: str, start: int) -> int:
+    """Position of ``phrase`` as whole words in ``text`` at or after ``start``, or -1."""
+    match = re.compile(rf"(?<!\S){re.escape(phrase)}(?!\S)").search(text, start)
+    return match.start() if match else -1
+
+
+# Per-column folding state: UNSET until the column first holds text, NO_REPEATS
+# when that text came from a single cell, or [start, end, cursor] spanning text
+# that an outer multi-line cell reported whole.
+UNSET = None
+NO_REPEATS = False
+
+
+def _fold_state(record: list[str], overlapped: set[int]) -> list:
+    """Folding state for a record, given which of its first row's cells overlapped."""
+    return [
+        ([0, len(cell), 0] if column in overlapped else NO_REPEATS) if cell else UNSET
+        for column, cell in enumerate(record)
+    ]
+
+
+def _append_cells(target: list[str], row: list[str], state: list, overlapped: set[int]) -> None:
+    """
+    Fold a wrapped row into the record above it, cell by cell.
+
+    An outer cell spanning several lines is reported whole on its first row
+    while a phantom sub-column repeats it line by line in the rows below.
+    Only in a column whose text came from such an outer cell (seen as two
+    overlapping raw cells) is a wrapped line dropped, and only when its words
+    occur, in order, within that whole text. Every other line is appended,
+    even one repeating earlier wording, so no line of the source is lost.
+    """
+    for column, cell in enumerate(row):
+        if not cell:
+            continue
+        current = target[column]
+        span = state[column]
+        if span is UNSET:
+            joined = f"{current} {cell}" if current else cell
+            target[column] = joined
+            start = len(joined) - len(cell)
+            state[column] = [start, len(joined), start] if column in overlapped else NO_REPEATS
+            continue
+        if span is not NO_REPEATS:
+            start, end, cursor = span
+            found = _find_words(current, cell, max(cursor, start))
+            if found >= 0 and found + len(cell) <= end:
+                span[2] = found + len(cell)
+                continue
+        target[column] = f"{current} {cell}" if current else cell
+
+
+def _fold_sparse_records(
+    rows: list[list[str]], groups: list[list[int]], leading: list[int]
+) -> list[list[int]]:
+    """
+    Fold "records" that are really wrapped lines into the record above.
+
+    When the source table left a key column such as Reference out of the
+    record columns, every wrapped line of a long product name ("Customer",
+    "Order Management") starts a record of its own. Those rows fill far fewer
+    cells than a real record and never fill a key column, meaning one that
+    real record starts fill and these sparse rows essentially never do. A
+    sparse row that does fill a key column, or an identifying column (short
+    values, distinct in every real record, like a reference number), is a
+    genuine record and is kept, however many such rows there are. Without a
+    recognisable key column nothing is folded.
+
+    ``groups`` hold row indices, each starting with the row that opened a
+    record; ``leading`` (the tail of the previous page) may be extended.
+    """
+    if len(groups) < SPARSE_FOLD_MIN_RECORDS:
+        return groups
+
+    def filled(index: int) -> int:
+        return sum(1 for cell in rows[index] if cell)
+
+    counts = sorted(filled(group[0]) for group in groups)
+    typical = counts[len(counts) // 2]
+    dense = [rows[group[0]] for group in groups if filled(group[0]) >= typical - 1]
+    sparse = [rows[group[0]] for group in groups if filled(group[0]) < typical - 1]
+    if not sparse:
+        return groups
+
+    width = len(rows[0])
+    keys = [
+        column
+        for column in range(width)
+        if sum(1 for row in dense if row[column]) >= RECORD_COLUMN_SHARE * len(dense)
+        and sum(1 for row in sparse if row[column]) <= (1 - RECORD_COLUMN_SHARE) * len(sparse)
+    ]
+    if not keys:
+        return groups
+
+    def identifying(column: int) -> bool:
+        values = [row[column] for row in dense if row[column]]
+        return (
+            len(values) >= RECORD_COLUMN_SHARE * len(dense)
+            and len(set(values)) == len(values)
+            and sorted(len(value) for value in values)[len(values) // 2] <= IDENTIFYING_VALUE_MAX_CHARS
+        )
+
+    protected = set(keys) | {column for column in range(width) if identifying(column)}
+
+    kept: list[list[int]] = []
+    for group in groups:
+        start = rows[group[0]]
+        if filled(group[0]) < typical - 1 and not any(start[column] for column in protected):
+            (kept[-1] if kept else leading).extend(group)
+        else:
+            kept.append(group)
+    return kept
+
+
+def _continuation_records(
+    rows: list[list[str]],
+    record_columns: list[int],
+    overlaps: list[set[int]] | None = None,
+) -> tuple[list[list[str]], list[set[int]], list[list[str]]]:
+    """
+    Split mapped continuation rows into leading fragments and whole records.
+
+    Fragments before the first whole record are the tail of the previous
+    page's last record, cut by the page break. Returns the fragments, their
+    overlap evidence (see _map_to_carried_columns), and the records.
+    """
+    overlaps = overlaps if overlaps is not None else [set() for _ in rows]
+    leading: list[int] = []
+    groups: list[list[int]] = []
+    for index, row in enumerate(rows):
+        if all(row[column] for column in record_columns):
+            groups.append([index])
+        elif groups:
+            groups[-1].append(index)
+        else:
+            leading.append(index)
+
+    records: list[list[str]] = []
+    for group in _fold_sparse_records(rows, groups, leading):
+        record = list(rows[group[0]])
+        state = _fold_state(record, overlaps[group[0]])
+        for index in group[1:]:
+            _append_cells(record, rows[index], state, overlaps[index])
+        records.append(record)
+    return [rows[index] for index in leading], [overlaps[index] for index in leading], records
+
+
+def _table_element(page_number: int, bbox: list[float], header: list[str], rows: list[list[str]]) -> dict:
+    table_text = _table_to_text(header, rows)
+    return {
+        "text": table_text,
+        "element_type": "table",
+        "page_number": page_number,
+        "bbox": bbox,
+        "heading_level": None,
+        "table": {"header": header, "rows": rows},
+        "is_boilerplate": is_boilerplate(table_text),
+        "is_running_text": False,
+    }
+
+
+def _continue_table(
+    page: fitz.Page,
+    page_number: int,
+    table,
+    raw_rows: list[list],
+    own_header: list[str],
+    previous: dict,
+    running_text: set[str],
+) -> tuple[dict | None, dict] | None:
+    """
+    Parse ``table`` as the continuation of ``previous``, or return None.
+
+    On success returns the new table element (None when the page held only
+    the tail of the previous record) and a description of the table for the
+    next page's continuation check. A tail is appended to the previous
+    page's last record, which keeps the record on the page where it starts.
+    """
+    extents = _raw_column_extents(table)
+    header, spans = previous["header"], previous["spans"]
+    mapped, overlaps = _map_to_carried_columns(
+        raw_rows, _raw_column_positions(table), header, spans
+    )
+    # Scanning the page for text is the costly check, so it only runs for a
+    # table positioned to continue; otherwise the positional checks fail anyway.
+    positioned = table.bbox[1] <= CONTINUATION_CANDIDATE_TOP * page.rect.height
+    candidate = {
+        "bbox": list(table.bbox),
+        "page_height": page.rect.height,
+        "is_first_on_page": True,
+        "boundaries": sorted({edge for extent in extents if extent for edge in extent}),
+        "own_header": own_header,
+        "first_row": mapped[0] if mapped else [],
+        "text_before": _has_body_text(page, 0, table.bbox[1], running_text) if positioned else True,
+    }
+    if not _is_table_continuation(previous, candidate):
+        return None
+
+    target = previous["element"]
+    fragments, fragment_overlaps, records = _continuation_records(
+        mapped, _record_columns(header, target["table"]["rows"], mapped), overlaps
+    )
+    if not fragments and not records:
+        return None
+    # Text is never mapped into the carried header's unnamed phantom columns,
+    # so they would count as empty cells; usability is judged on named ones.
+    named = [index for index, label in enumerate(header) if label]
+    if records and not _table_is_usable(
+        [header[index] for index in named], [[row[index] for index in named] for row in records]
+    ):
+        return None
+
+    if fragments:
+        last_record = target["table"]["rows"][-1]
+        # The previous page's text is never a phantom repeat of this page's
+        # cells, so every column starts unset: the tail's own first cell in
+        # each column decides whether later lines can repeat it.
+        state: list = [UNSET] * len(last_record)
+        for fragment, overlapped in zip(fragments, fragment_overlaps):
+            _append_cells(last_record, fragment, state, overlapped)
+        target["text"] = _table_to_text(header, target["table"]["rows"])
+        target["is_boilerplate"] = is_boilerplate(target["text"])
+        target["table"].setdefault("absorbed_fragments", []).append(
+            {"page_number": page_number, "bbox": list(table.bbox)}
+        )
+
+    element = None
+    if records:
+        element = _table_element(page_number, list(table.bbox), list(header), records)
+        element["table"]["continued_from_page"] = previous["page_number"]
+
+    described = {
+        "element": element or target,
+        "header": header,
+        "spans": spans,
+        "bbox": list(table.bbox),
+        "page_height": page.rect.height,
+        "page_number": page_number,
+    }
+    return element, described
+
+
+def _extract_tables(
+    page: fitz.Page,
+    page_number: int,
+    previous: dict | None = None,
+    running_text: set[str] | None = None,
+) -> tuple[list[dict], list[list[float]], dict | None]:
+    """
+    Extract a page's tables.
+
+    ``previous`` describes the previous page's lowest table; when this page's
+    first table continues it, the carried header is reused. Returns the table
+    elements, every table region consumed (including one whose rows were all
+    appended to the previous page), and a description of this page's lowest
+    table for the next page.
+    """
+    elements: list[dict] = []
+    consumed: list[list[float]] = []
     accepted_bboxes: list[list[float]] = []
+    lowest: dict | None = None
+    running_text = running_text or set()
 
     try:
         found = page.find_tables()
     except Exception as exc:
         logger.debug("Table detection failed on page %d: %s", page_number, exc)
-        return elements
+        return elements, consumed, lowest
 
     if not found.tables:
-        return elements
+        return elements, consumed, lowest
 
     words = page.get_text("words")
+    tables = list(found.tables)
+    first = min(range(len(tables)), key=lambda index: tables[index].bbox[1])
+    continued_index = None
 
-    for table in found.tables:
+    def note_lowest(description: dict) -> None:
+        nonlocal lowest
+        if lowest is None or description["bbox"][3] > lowest["bbox"][3]:
+            lowest = description
+
+    # The candidate continuation is tried first so that a duplicate detection
+    # of the same region cannot be accepted under a data-row header.
+    if previous is not None:
+        table = tables[first]
         try:
-            header, rows = _normalize_table(_extract_cells(page, table, words))
+            raw_rows = _extract_cells(page, table, words)
+            own_header, _rows, _columns = _normalize_table_columns(raw_rows)
+            continued = _continue_table(
+                page, page_number, table, raw_rows, own_header, previous, running_text
+            )
+        except Exception as exc:
+            logger.debug("Continuation check failed on page %d: %s", page_number, exc)
+            continued = None
+        if continued is not None:
+            element, described = continued
+            continued_index = first
+            accepted_bboxes.append(list(table.bbox))
+            consumed.append(list(table.bbox))
+            if element is not None:
+                elements.append(element)
+            note_lowest(described)
+
+    for index, table in enumerate(tables):
+        if index == continued_index:
+            continue
+        try:
+            header, rows, columns = _normalize_table_columns(_extract_cells(page, table, words))
         except Exception as exc:
             logger.debug("Table extraction failed on page %d: %s", page_number, exc)
             continue
@@ -374,22 +1034,31 @@ def _extract_tables(page: fitz.Page, page_number: int) -> list[dict]:
         ):
             continue
         accepted_bboxes.append(bbox)
+        consumed.append(bbox)
 
-        table_text = _table_to_text(header, rows)
-        elements.append(
+        element = _table_element(page_number, bbox, header, rows)
+        elements.append(element)
+        note_lowest(
             {
-                "text": table_text,
-                "element_type": "table",
-                "page_number": page_number,
+                "element": element,
+                "header": header,
+                "spans": _column_spans(header, columns, _raw_column_extents(table), bbox[2]),
                 "bbox": bbox,
-                "heading_level": None,
-                "table": {"header": header, "rows": rows},
-                "is_boilerplate": is_boilerplate(table_text),
-                "is_running_text": False,
+                "page_height": page.rect.height,
+                "page_number": page_number,
             }
         )
 
-    return elements
+    if lowest is not None:
+        # Only a table ending low on the page can continue, so only then is
+        # the page scanned for text beneath it.
+        ends_low = lowest["bbox"][3] >= CONTINUATION_PREVIOUS_BOTTOM * page.rect.height
+        lowest["text_after"] = (
+            _has_body_text(page, lowest["bbox"][3], page.rect.height, running_text)
+            if ends_low
+            else True
+        )
+    return elements, consumed, lowest
 
 
 def _extract_text_blocks(
@@ -681,13 +1350,17 @@ def parse_pdf(file_path: str | Path) -> list[dict]:
         profile = profile_font_sizes(doc)
         running_text = find_running_text(doc)
         elements: list[dict] = []
+        # The previous page's lowest table, carried so a table cut by the page
+        # break keeps its header on the next page.
+        previous_table: dict | None = None
 
         for page_index in range(len(doc)):
             page = doc[page_index]
             page_number = page_index + 1
 
-            table_elements = _extract_tables(page, page_number)
-            table_bboxes = [element["bbox"] for element in table_elements]
+            table_elements, table_bboxes, previous_table = _extract_tables(
+                page, page_number, previous_table, running_text
+            )
 
             text_elements = _extract_text_blocks(
                 page, page_number, profile, table_bboxes, running_text

@@ -29,7 +29,9 @@ WHERE table_name = %s;
 
 
 def connect(db_config: VectorDBConfig | None = None):
+    """Connect to the configured database, or raise ConfigurationError naming what is unset."""
     config = db_config or vectordb_config
+    config.require()
     return psycopg2.connect(
         host=config.host,
         port=config.port,

@@ -11,7 +11,6 @@ DOCUMENT_METADATA_SCHEMA = {
         "geographic_scope": {"type": "string"},
         "version_label": {"type": "string"},
         "effective_date": {"type": "string"},
-        "related_entities": {"type": "array", "items": {"type": "string"}},
         "sensitivity": {"type": "string"},
         "language": {"type": "string"},
     },

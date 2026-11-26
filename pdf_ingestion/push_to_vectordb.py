@@ -186,6 +186,35 @@ def _build_chunk_row(
     }
 
 
+OBSOLETE_CHUNKS_SQL = f"""
+DELETE FROM {CHUNKS_TABLE}
+WHERE document_id = %(document_id)s
+  AND NOT (id = ANY(%(keep)s));
+"""
+
+
+def remove_obsolete_chunks(cur, document_id: str, keep_ids: list[str]) -> int:
+    """
+    Delete this document's stored chunks that the new ingest did not write.
+
+    Chunk ids follow the document's structure, so a re-ingest after the
+    parser changes writes some new ids and stops writing old ones; without
+    this the old rows would linger beside the new and keep being retrieved.
+    Only rows of ``document_id`` are touched. Run inside the ingest's
+    transaction, so the deletion commits or rolls back with the new rows.
+
+    A parse that produced no chunks at all deletes nothing: an empty result is
+    far more likely a parsing failure than a document that is now blank.
+    """
+    if not keep_ids:
+        logger.warning(
+            "No chunks written for document %s; keeping its stored chunks", document_id
+        )
+        return 0
+    cur.execute(OBSOLETE_CHUNKS_SQL, {"document_id": document_id, "keep": keep_ids})
+    return cur.rowcount
+
+
 def ingest_pdf(
     file_path: str | Path,
     source_name: str = DEFAULT_SOURCE,
@@ -197,7 +226,8 @@ def ingest_pdf(
     Parse, chunk, enrich, embed, and persist a single PDF.
 
     Chunk ids are derived from the document and stable path, so re-ingesting
-    the same file refreshes rows rather than duplicating them.
+    the same file refreshes rows rather than duplicating them, and the
+    document's chunks that the new parse no longer produces are removed.
     """
     db_config = db_config or vectordb_config
     llm_config = llm_config or gemini_config
@@ -220,12 +250,22 @@ def ingest_pdf(
     )
 
     full_text = "\n\n".join(element["text"] for element in elements)
+    metadata_report: dict = {}
     doc_meta = merge_document_metadata(
         document,
         extract_document_metadata(
-            full_text, llm_config=llm_config, max_tokens=ing_config.metadata_max_tokens
+            full_text,
+            llm_config=llm_config,
+            max_tokens=ing_config.metadata_max_tokens,
+            report=metadata_report,
         ),
     )
+    if metadata_report.get("status") == "failed":
+        logger.warning(
+            "Document metadata unavailable for %s; stored as unknown: %s",
+            file_path.name,
+            metadata_report.get("error"),
+        )
 
     doc_timestamp = parse_timestamp(doc_meta.get("effective_date"))
 
@@ -278,9 +318,10 @@ def ingest_pdf(
                 )
                 cur.execute(sql, values)
 
-                # Embedding and writing are interleaved so a failure late in a
-                # large document does not discard everything already embedded.
-                # Deterministic ids make the resumed run overwrite cleanly.
+                # Every write below shares one transaction: the connection
+                # commits only if the whole document succeeds and rolls back
+                # on any exception, so a failure part-way through leaves the
+                # previously stored chunks exactly as they were.
                 written = 0
                 total = len(rows)
                 for start in range(0, total, WRITE_BATCH_SIZE):
@@ -309,16 +350,22 @@ def ingest_pdf(
                         100 * written / max(total, 1),
                     )
 
+                removed = remove_obsolete_chunks(cur, document_id, [row["id"] for row in rows])
+
         logger.info(
-            "Ingested %s: %d elements, %d knowledge objects",
+            "Ingested %s: %d elements, %d knowledge objects, %d obsolete removed",
             file_path.name,
             len(elements),
             written,
+            removed,
         )
         return {
             "file": file_path.name,
             "elements": len(elements),
             "chunks": written,
+            "removed": removed,
+            "metadata": metadata_report.get("status", "unknown"),
+            **({"metadata_error": metadata_report["error"]} if "error" in metadata_report else {}),
             "document_id": document_id,
             "source_id": source_id,
         }

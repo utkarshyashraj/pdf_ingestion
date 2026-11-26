@@ -3,3 +3,5 @@ requests>=2.31
 psycopg2-binary>=2.9
 pymupdf>=1.24
 python-dotenv>=1.0
+fastapi>=0.142
+uvicorn>=0.54

@@ -29,7 +29,8 @@ CREATE TABLE IF NOT EXISTS rag_documents (
 );
 
 -- Knowledge objects / chunks retrieved by hybrid search.
--- embedding uses Gemini gemini-embedding-001 with outputDimensionality=768.
+-- embedding holds Gemini vectors requested at outputDimensionality=768 from the
+-- single EMBEDDING_MODEL configured for the whole index (gemini-embedding-2).
 CREATE TABLE IF NOT EXISTS rag_knowledge_chunks (
     id            text PRIMARY KEY,
     source_id     text REFERENCES rag_sources (id),
